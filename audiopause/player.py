@@ -1,0 +1,322 @@
+"""
+Audio Pause - live player.
+
+Open a sound file and press Play. Press Pause (or the space bar):
+  - "Audio Pause" ON : the sound sustains (Sine + Noise freeze) until you
+                       press Play again, then playback continues from the
+                       pause point.
+  - "Audio Pause" OFF: an ordinary pause (the sound just stops).
+
+Run from the Final Project folder:
+  .venv/bin/python -m audiopause.player [file.wav]
+"""
+
+import os
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox
+
+import numpy as np
+import sounddevice as sd
+import soundfile as sf
+
+from audiopause.freeze import MultiChannelFreeze
+
+BLOCK = 512            # samples per audio callback
+FADE_SECONDS = 0.03    # cross-fade between the original and the frozen sound
+
+
+class Engine:
+    """Audio side. Runs the sounddevice callback; the GUI only calls the
+    public methods below."""
+
+    def __init__(self):
+        self.x = None
+        self.fs = 44100
+        self.pos = 0                 # read position in the file (samples)
+        self.state = "stopped"       # stopped | playing | frozen | paused
+        self.freeze = None           # MultiChannelFreeze while frozen
+        self.fade = None             # (kind, index, length) during a cross-fade
+        self.audio_pause = True
+        self.resume_pos = 0
+        self.lock = threading.Lock()
+        self.stream = None
+
+    # ---------------- file ----------------
+    def load(self, path):
+        x, fs = sf.read(path, always_2d=True, dtype="float32")
+        self.stop_stream()
+        with self.lock:
+            self.x = x.astype(np.float64)
+            self.fs = fs
+            self.pos = 0
+            self.state = "stopped"
+            self.freeze = None
+            self.fade = None
+        self.stream = sd.OutputStream(samplerate=fs, channels=x.shape[1],
+                                      blocksize=BLOCK, callback=self._callback)
+        self.stream.start()
+
+    def stop_stream(self):
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+
+    # ---------------- controls ----------------
+    def play(self):
+        with self.lock:
+            if self.x is None:
+                return
+            if self.state == "frozen":
+                self.fade = ("out_of_freeze", 0, self._fade_len())
+            elif self.state == "paused":
+                self.fade = ("fade_in", 0, self._fade_len())
+            if self.pos >= len(self.x):
+                self.pos = 0
+            self.state = "playing"
+
+    def pause(self):
+        if self.x is None:
+            return
+        with self.lock:
+            if self.state != "playing":
+                return
+            p = self.pos
+            use_freeze = self.audio_pause
+        if use_freeze:
+            # Analysis takes a few ms; do it outside the lock.
+            model = MultiChannelFreeze(self.x, self.fs, p)
+            with self.lock:
+                if self.state != "playing":
+                    return
+                # Playback moved on while we analysed; advance the frozen
+                # sines by the same amount so their phase matches the
+                # original at the current position.
+                if self.pos > p:
+                    model.render(self.pos - p)
+                self.freeze = model
+                # The pause takes effect at the current position: cross-fade
+                # from the original (continuing past p) into the frozen sound,
+                # and resume later from p.
+                self.fade = ("into_freeze", 0, self._fade_len())
+                self.resume_pos = p
+                self.state = "frozen"
+        else:
+            with self.lock:
+                self.fade = ("fade_out", 0, self._fade_len())
+                self.resume_pos = self.pos
+                self.state = "paused"
+
+    def seek(self, fraction):
+        with self.lock:
+            if self.x is None:
+                return
+            self.pos = int(fraction * len(self.x))
+            if self.state in ("frozen", "paused"):
+                self.resume_pos = self.pos
+
+    def position(self):
+        if self.x is None:
+            return 0.0, 0.0
+        return self.pos / self.fs, len(self.x) / self.fs
+
+    def _fade_len(self):
+        return max(1, int(FADE_SECONDS * self.fs))
+
+    # ---------------- audio callback ----------------
+    def _original(self, start, count):
+        out = np.zeros((count, self.x.shape[1]))
+        seg = self.x[start:start + count]
+        out[:len(seg)] = seg
+        return out
+
+    def _callback(self, outdata, frames, time, status):
+        with self.lock:
+            outdata[:] = self._render(frames)
+
+    def _render(self, frames):
+        if self.x is None or self.state == "stopped":
+            return np.zeros((frames, outdata_channels(self)))
+        fade = self.fade
+        if self.state == "playing":
+            out = self._original(self.pos, frames)
+            if fade and fade[0] == "out_of_freeze":
+                kind, i, L = fade
+                g = gains(i, frames, L)
+                frozen = self.freeze.render(frames)
+                out = frozen * (1 - g)[:, None] + out * g[:, None]
+                self._advance_fade(frames, done_state=None)
+                if self.fade is None:
+                    self.freeze = None
+            elif fade and fade[0] == "fade_in":
+                g = gains(fade[1], frames, fade[2])
+                out = out * g[:, None]
+                self._advance_fade(frames)
+            self.pos += frames
+            if self.pos >= len(self.x):
+                self.state = "stopped"
+                self.pos = len(self.x)
+            return out
+        if self.state == "frozen":
+            frozen = self.freeze.render(frames)
+            if fade and fade[0] == "into_freeze":
+                g = gains(fade[1], frames, fade[2])
+                orig = self._original(self.pos, frames)
+                out = orig * (1 - g)[:, None] + frozen * g[:, None]
+                self.pos += frames
+                self._advance_fade(frames)
+                if self.fade is None:
+                    self.pos = self.resume_pos
+                return out
+            return frozen
+        if self.state == "paused":
+            if fade and fade[0] == "fade_out":
+                g = 1 - gains(fade[1], frames, fade[2])
+                out = self._original(self.pos, frames) * g[:, None]
+                self.pos += frames
+                self._advance_fade(frames)
+                if self.fade is None:
+                    self.pos = self.resume_pos
+                return out
+            return np.zeros((frames, self.x.shape[1]))
+        return np.zeros((frames, self.x.shape[1]))
+
+    def _advance_fade(self, frames, done_state=None):
+        kind, i, L = self.fade
+        i += frames
+        self.fade = None if i >= L else (kind, i, L)
+
+
+def outdata_channels(engine):
+    return engine.x.shape[1] if engine.x is not None else 1
+
+
+def gains(start, count, length):
+    """Equal-power fade-in gain for samples start..start+count of a fade."""
+    t = np.clip((np.arange(start, start + count)) / length, 0, 1)
+    return np.sin(0.5 * np.pi * t)
+
+
+class App:
+    def __init__(self, root, path=None):
+        self.root = root
+        self.engine = Engine()
+        root.title("Audio Pause")
+        root.geometry("640x260")
+        root.minsize(480, 220)
+
+        top = tk.Frame(root, padx=12, pady=10)
+        top.pack(fill="x")
+        tk.Button(top, text="Open…", command=self.open).pack(side="left")
+        self.file_label = tk.Label(top, text="No file", anchor="w")
+        self.file_label.pack(side="left", padx=10, fill="x", expand=True)
+
+        self.canvas = tk.Canvas(root, height=100, bg="#111", highlightthickness=0)
+        self.canvas.pack(fill="x", padx=12)
+        self.canvas.bind("<Button-1>", self.on_click)
+        self.canvas.bind("<Configure>", lambda e: self.draw_wave())
+
+        bottom = tk.Frame(root, padx=12, pady=10)
+        bottom.pack(fill="x")
+        self.play_btn = tk.Button(bottom, text="▶ Play", width=10,
+                                  command=self.toggle)
+        self.play_btn.pack(side="left")
+        self.mode = tk.BooleanVar(value=True)
+        tk.Checkbutton(bottom, text="Audio Pause (sustain on pause)",
+                       variable=self.mode, command=self.on_mode).pack(side="left", padx=12)
+        self.time_label = tk.Label(bottom, text="0.00 / 0.00 s")
+        self.time_label.pack(side="right")
+        self.status = tk.Label(root, text="Space = play / pause", fg="#666")
+        self.status.pack(anchor="w", padx=12)
+
+        root.bind("<space>", lambda e: self.toggle())
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        if path:
+            self.load(path)
+        self.tick()
+
+    # ---------------- actions ----------------
+    def open(self):
+        path = filedialog.askopenfilename(
+            filetypes=[("Audio", "*.wav *.flac *.ogg *.aiff *.aif"), ("All", "*")])
+        if path:
+            self.load(path)
+
+    def load(self, path):
+        try:
+            self.engine.load(path)
+        except Exception as exc:          # show the error instead of crashing
+            messagebox.showerror("Audio Pause", f"Could not open file:\n{exc}")
+            return
+        self.file_label.config(text=os.path.basename(path))
+        self.draw_wave()
+
+    def toggle(self):
+        e = self.engine
+        if e.state == "playing":
+            e.pause()
+        else:
+            e.play()
+
+    def on_mode(self):
+        self.engine.audio_pause = self.mode.get()
+
+    def on_click(self, event):
+        w = max(self.canvas.winfo_width(), 1)
+        self.engine.seek(event.x / w)
+
+    def quit(self):
+        self.engine.stop_stream()
+        self.root.destroy()
+
+    # ---------------- drawing ----------------
+    def draw_wave(self):
+        c = self.canvas
+        c.delete("wave")
+        x = self.engine.x
+        if x is None:
+            return
+        w, h = max(c.winfo_width(), 2), max(c.winfo_height(), 2)
+        mono = np.abs(x).max(axis=1)
+        edges = np.linspace(0, len(mono), w + 1).astype(int)
+        peaks = np.array([mono[a:b].max() if b > a else 0
+                          for a, b in zip(edges[:-1], edges[1:])])
+        peaks = peaks / (peaks.max() + 1e-12)
+        mid = h / 2
+        for i, p in enumerate(peaks):
+            c.create_line(i, mid - p * mid * 0.9, i, mid + p * mid * 0.9,
+                          fill="#4aa3df", tags="wave")
+
+    def tick(self):
+        e = self.engine
+        t, total = e.position()
+        c = self.canvas
+        c.delete("head")
+        if total > 0:
+            xpos = (e.resume_pos / e.fs if e.state in ("frozen", "paused")
+                    else t) / total * c.winfo_width()
+            color = "#ffcc33" if e.state == "frozen" else "white"
+            c.create_line(xpos, 0, xpos, c.winfo_height(), fill=color,
+                          width=2, tags="head")
+        labels = {"playing": "⏸ Pause", "frozen": "▶ Play",
+                  "paused": "▶ Play", "stopped": "▶ Play"}
+        self.play_btn.config(text=labels[e.state])
+        status = {"frozen": "Paused - sound sustained (Sine + Noise)",
+                  "paused": "Paused - silent",
+                  "playing": "Playing", "stopped": "Stopped"}[e.state]
+        self.status.config(text=f"{status}   ·   Space = play / pause")
+        self.time_label.config(text=f"{t:.2f} / {total:.2f} s")
+        self.root.after(30, self.tick)
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) > 1 else None
+    root = tk.Tk()
+    App(root, path)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

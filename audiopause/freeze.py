@@ -1,0 +1,382 @@
+"""
+Audio Pause - core analysis and synthesis.
+
+When the user pauses, the short piece of audio just before the pause point is
+split into two parts (Sine + Noise decomposition):
+
+  1. Sinusoidal part: spectral peaks of one frame (amplitude, frequency and
+     phase), found with the same peak picking and parabolic interpolation as
+     HW4's mySinAnalysis2026.m. They are then synthesized forever with
+     constant amplitude and frequency.
+  2. Stationary noise part: what is left of the spectrum after the peaks are
+     removed (the residual). Its magnitude envelope is averaged over a few
+     frames, and new noise with that envelope is synthesized forever.
+
+Sustaining both parts is like slowing the sound down indefinitely.
+"""
+
+import numpy as np
+from scipy.ndimage import percentile_filter
+from scipy.signal import peak_prominences
+
+
+# ----------------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------------
+
+def frame_length(fs, seconds=0.05):
+    """Analysis frame length: the power of two closest to `seconds`."""
+    return int(2 ** round(np.log2(seconds * fs)))
+
+
+def periodic_hann(n):
+    return 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n) / n)
+
+
+def _segment(x, end, n):
+    """The n samples ending at index `end`, zero-padded at the start."""
+    start = end - n
+    if start >= 0:
+        return x[start:end].astype(np.float64)
+    out = np.zeros(n)
+    if end > 0:
+        out[-end:] = x[:end]
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Sinusoidal analysis (port of HW4 mySinAnalysis2026.m)
+# ----------------------------------------------------------------------------
+
+def find_peaks(mag_db, max_peaks, min_sep_bins, floor_db, min_prom_db,
+               lobe_bins):
+    """Indices of spectral peaks in mag_db, largest first.
+
+    A local maximum counts as a sinusoid when
+      - it is above floor_db,
+      - it stands at least min_prom_db above the valleys on both sides
+        (prominence), and
+      - it is not a window sidelobe of a bigger peak: Hann sidelobes are
+        31 dB or more below their main peak, so a peak within 3 * lobe_bins
+        of a peak that is 25 dB bigger is dropped.
+    As in mySinAnalysis2026.m, a larger peak removes smaller peaks closer
+    than min_sep_bins.
+    """
+    m = mag_db
+    is_peak = np.zeros(len(m), dtype=bool)
+    is_peak[1:-1] = (m[1:-1] > m[:-2]) & (m[1:-1] >= m[2:]) & (m[1:-1] > floor_db)
+    idx = np.flatnonzero(is_peak)
+    if len(idx) == 0:
+        return idx
+    prom = peak_prominences(m, idx, wlen=8 * lobe_bins + 1)[0]
+    idx = idx[prom >= min_prom_db]
+    idx = idx[np.argsort(m[idx])[::-1]]          # sort by magnitude, descending
+    kept = []
+    for i in idx:
+        ok = True
+        for j in kept:
+            d = abs(i - j)
+            if d <= min_sep_bins or (d <= 3 * lobe_bins and m[j] - m[i] > 25):
+                ok = False
+                break
+        if ok:
+            kept.append(i)
+            if len(kept) == max_peaks:
+                break
+    return np.array(kept, dtype=int)
+
+
+def analyze_sines(frame, fs, nfft, max_peaks=100, min_sep_hz=30.0, range_db=70.0,
+                  min_prom_db=6.0, above_noise_db=10.0):
+    """Amplitudes (linear), frequencies (Hz) and phases (rad) of the
+    sinusoids in one frame. Phase is measured at the centre of the frame.
+
+    Returns (amps, freqs, phases, info) where info holds the spectrum for
+    plotting.
+    """
+    n = len(frame)
+    w = np.hanning(n + 2)[1:-1]                  # symmetric Hann, no zero ends
+    # Zero-phase windowing: put the frame centre at index 0, so the phase of
+    # each peak is the phase at the frame centre.
+    buf = np.zeros(nfft)
+    half = n // 2
+    xw = frame * w
+    buf[:n - half] = xw[half:]
+    buf[-half:] = xw[:half]
+    X = np.fft.rfft(buf)
+    mag = np.abs(X)
+    mag_db = 20 * np.log10(mag + 1e-12)
+
+    df = fs / nfft
+    lobe_bins = int(np.ceil(2 * nfft / n))       # Hann main lobe half-width
+    # Local noise level: for a noise-only spectrum the 20th percentile of the
+    # power lies 6.5 dB below its mean (exponential distribution). Taking a
+    # low percentile also works between dense harmonics, where the median
+    # would sit on the peaks. A sinusoid must stand above_noise_db above it.
+    noise_db = percentile_filter(mag_db, 20, size=max(int(300 / df), 8 * lobe_bins) | 1,
+                                 mode="nearest") + 6.5
+    floor_db = np.maximum(mag_db.max() - range_db, noise_db + above_noise_db)
+    pk = find_peaks(mag_db, max_peaks, int(np.ceil(min_sep_hz / df)),
+                    floor_db[1:-1], min_prom_db, lobe_bins)
+    pk = pk[(pk > 0) & (pk < len(mag) - 1)]
+
+    # Parabolic interpolation on the dB spectrum (same formula as HW4)
+    l0 = mag_db[pk]
+    lm = mag_db[pk - 1]
+    lp = mag_db[pk + 1]
+    a = (lm + lp - 2 * l0) / 2
+    b = (lp - lm) / 2
+    a = np.where(a == 0, -1e-9, a)
+    q = -b / (2 * a)
+    peak_db = l0 - b ** 2 / (4 * a)
+    freqs = (pk + q) * df
+    # A sinusoid of amplitude A gives a peak of A * sum(w) / 2
+    amps = 10 ** (peak_db / 20) / (w.sum() / 2)
+    phases = np.angle(X[pk])
+
+    order = np.argsort(freqs)
+    info = {"X": X, "mag_db": mag_db, "df": df, "peak_bins": pk[order],
+            "window": w}
+    return amps[order], freqs[order], phases[order], info
+
+
+# ----------------------------------------------------------------------------
+# Residual (stationary noise) analysis
+# ----------------------------------------------------------------------------
+
+def residual_power(frame, fs, nfft, max_peaks=100, min_sep_hz=30.0,
+                   range_db=70.0, lobe_bins=None):
+    """Power spectrum of one frame with the sinusoidal part removed.
+
+    Step 1: the measured sinusoids are synthesized and subtracted from the
+    frame in the time domain (residual = frame - sinusoidal part).
+    Step 2: what is left under each peak's main lobe is replaced by a straight
+    line (in dB) between the bins just outside the lobe, so the noise floor
+    stays continuous.
+    """
+    n = len(frame)
+    amps, freqs, phases, info = analyze_sines(frame, fs, nfft, max_peaks,
+                                              min_sep_hz, range_db)
+    # Phases are measured at the frame centre (index n // 2)
+    t = np.arange(n) - n // 2
+    sines = (amps[:, None] * np.cos(2 * np.pi * freqs[:, None] / fs * t
+                                    + phases[:, None])).sum(0) if len(amps) else 0
+    w = info["window"]
+    R = np.fft.rfft((frame - sines) * w, nfft)
+    p_db = 20 * np.log10(np.abs(R) + 1e-12)      # 20log10|R| = 10log10|R|^2
+    if lobe_bins is None:
+        lobe_bins = int(np.ceil(2 * nfft / n)) + 1   # Hann main lobe = +-2 bins
+    nb = len(p_db)
+    for k in info["peak_bins"]:
+        lo, hi = max(k - lobe_bins, 0), min(k + lobe_bins, nb - 1)
+        p_db[lo:hi + 1] = np.linspace(p_db[lo], p_db[hi], hi - lo + 1)
+    return 10 ** (p_db / 10), w
+
+
+def smooth(v, width):
+    if width <= 1:
+        return v
+    k = np.ones(width) / width
+    pad = width // 2
+    vp = np.pad(v, pad, mode="edge")
+    return np.convolve(vp, k, mode="same")[pad:pad + len(v)]
+
+
+# ----------------------------------------------------------------------------
+# The frozen sound
+# ----------------------------------------------------------------------------
+
+def sine_energy_fraction(x, fs, pause_index, frame_seconds, **kw):
+    """Share of the frame's energy that the detected sinusoids explain."""
+    n = frame_length(fs, frame_seconds)
+    frame = _segment(x, pause_index, n)
+    amps = analyze_sines(frame, fs, 4 * n, **kw)[0]
+    total = np.mean(frame ** 2)
+    return float(np.sum(amps ** 2) / 2 / total) if total > 0 else 0.0
+
+
+def choose_frame_seconds(x, fs, pause_index, max_peaks, min_sep_hz, range_db,
+                         candidates=(0.05, 0.02, 0.01), margin=0.1):
+    """Pick the analysis frame length for this pause point.
+
+    Long frames resolve close harmonics (voices, instruments); short frames
+    follow fast frequency sweeps (bird chirps). Keep the longest frame unless
+    a shorter one explains clearly more of the energy with sinusoids.
+    """
+    kw = dict(max_peaks=max_peaks, min_sep_hz=min_sep_hz, range_db=range_db)
+    best = candidates[0]
+    best_frac = sine_energy_fraction(x, fs, pause_index, best, **kw)
+    for c in candidates[1:]:
+        frac = sine_energy_fraction(x, fs, pause_index, c, **kw)
+        if frac > best_frac + margin:
+            best, best_frac = c, frac
+    return best
+
+
+class FreezeModel:
+    """Sine + Noise model of the sound at one pause point, for one channel.
+
+    render(n) returns the next n samples of the sustained sound, for as long
+    as you keep calling it.
+    """
+
+    def __init__(self, x, fs, pause_index, max_peaks=100, min_sep_hz=30.0,
+                 range_db=70.0, noise_seconds=0.1, frame_seconds="auto",
+                 use_sines=True, use_noise=True, seed=None):
+        self.fs = fs
+        if frame_seconds == "auto":
+            frame_seconds = choose_frame_seconds(x, fs, pause_index, max_peaks,
+                                                 min_sep_hz, range_db)
+        self.frame_seconds = frame_seconds
+        n = frame_length(fs, frame_seconds)
+        nfft = 4 * n
+        self.n = n
+
+        # ---- 1. Sinusoidal part: the frame that ends at the pause point ----
+        frame = _segment(x, pause_index, n)
+        amps, freqs, phases, info = analyze_sines(frame, fs, nfft, max_peaks,
+                                                  min_sep_hz, range_db)
+        self.amps, self.freqs = amps, freqs
+        self.info = info
+        omega = 2 * np.pi * freqs / fs
+        # Phase was measured at the frame centre; move it to the pause point
+        # so the frozen sines continue the original waveform without a jump.
+        self.phase = phases + omega * (n - n // 2)
+        self.omega = omega
+
+        # ---- 2. Stationary noise part: residual of several frames ----
+        # Median over frames, not mean, so one short event in an earlier frame
+        # (a chirp, a click) does not end up in the sustained noise. For noise
+        # the power in a bin is exponentially distributed, and its median is
+        # ln(2) times its mean, hence the 1 / ln(2) correction.
+        hop = n // 4
+        n_frames = max(1, int(noise_seconds * fs / hop))
+        frames = []
+        for i in range(n_frames):
+            seg = _segment(x, pause_index - i * hop, n)
+            p, w = residual_power(seg, fs, nfft, max_peaks, min_sep_hz, range_db)
+            frames.append(p)
+        if n_frames >= 3:
+            res_pow = np.median(frames, axis=0) / np.log(2)
+        else:
+            res_pow = np.mean(frames, axis=0)
+
+        def rms_of(pw):
+            # Mean power per sample (Parseval, corrected for the window)
+            return np.sqrt(pw[1:-1].sum() * 2 / (nfft * np.sum(w ** 2)))
+
+        # If the sound just got quieter (pause right after a loud note), the
+        # earlier frames would make the noise too loud. Cap it at 3 dB above
+        # the residual of the frame that ends at the pause point.
+        cap = rms_of(frames[0]) * np.sqrt(2)
+        if rms_of(res_pow) > cap:
+            res_pow = res_pow * (cap / rms_of(res_pow)) ** 2
+        self.noise_rms = rms_of(res_pow)
+        # Noise envelope at the synthesis resolution (frame length n)
+        env = np.sqrt(res_pow)
+        env = smooth(env, 4 * 5)                 # ~5 bins at frame resolution
+        f_an = np.arange(nfft // 2 + 1) * fs / nfft
+        f_syn = np.arange(n // 2 + 1) * fs / n
+        self.noise_env = np.interp(f_syn, f_an, env)
+        self.res_pow, self.f_an = res_pow, f_an
+
+        self.use_sines, self.use_noise = use_sines, use_noise
+        self.rng = np.random.default_rng(seed)
+        self._ola_win = np.sqrt(periodic_hann(n))    # sqrt-Hann, 50% overlap
+        self._noise_buf = np.zeros(0)
+        self._tail = np.zeros(n // 2)
+        self._noise_gain = 1.0
+        self._noise_gain = self._calibrate_noise()
+
+    # -- noise synthesis by overlap-add of random-phase frames --
+    def _noise_frame(self):
+        n = self.n
+        spec = self.noise_env * (self.rng.standard_normal(n // 2 + 1)
+                                 + 1j * self.rng.standard_normal(n // 2 + 1))
+        return np.fft.irfft(spec, n) * self._ola_win
+
+    def _next_noise_hop(self):
+        h = self.n // 2
+        f = self._noise_frame()
+        out = self._tail + f[:h]
+        self._tail = f[h:].copy()
+        return out
+
+    def _noise(self, count):
+        while len(self._noise_buf) < count:
+            self._noise_buf = np.concatenate([self._noise_buf,
+                                              self._next_noise_hop()])
+        out, self._noise_buf = self._noise_buf[:count], self._noise_buf[count:]
+        return out * self._noise_gain
+
+    def _calibrate_noise(self):
+        """Scale so the synthesized noise has the measured residual RMS."""
+        state = (self.rng.bit_generator.state, self._tail.copy())
+        test = self._noise(self.fs)
+        self.rng.bit_generator.state, self._tail = state[0], state[1]
+        self._noise_buf = np.zeros(0)
+        rms = np.sqrt(np.mean(test ** 2)) + 1e-12
+        return self.noise_rms / rms
+
+    def render(self, count):
+        out = np.zeros(count)
+        if self.use_sines and len(self.amps):
+            t = np.arange(count)
+            out += (self.amps[:, None] *
+                    np.cos(self.omega[:, None] * t + self.phase[:, None])).sum(0)
+            self.phase = np.mod(self.phase + self.omega * count, 2 * np.pi)
+        if self.use_noise:
+            out += self._noise(count)
+        return out
+
+
+class MultiChannelFreeze:
+    """One FreezeModel per channel. x has shape (samples, channels)."""
+
+    def __init__(self, x, fs, pause_index, **kw):
+        x = np.atleast_2d(x.T).T
+        self.models = [FreezeModel(x[:, c], fs, pause_index, **kw)
+                       for c in range(x.shape[1])]
+
+    def render(self, count):
+        return np.stack([m.render(count) for m in self.models], axis=1)
+
+
+# ----------------------------------------------------------------------------
+# Offline helper: insert an "audio pause" into a file
+# ----------------------------------------------------------------------------
+
+def equal_power_fade(n):
+    t = np.linspace(0, 1, n)
+    return np.sin(0.5 * np.pi * t), np.cos(0.5 * np.pi * t)   # (in, out)
+
+
+def pause_offline(x, fs, pause_time, hold_seconds, fade_seconds=0.03, **kw):
+    """Return the signal with an audio pause of hold_seconds at pause_time.
+
+    Output = original up to the pause, cross-fade into the frozen sound,
+    frozen sound, cross-fade back, original from the pause point onwards.
+    """
+    x = np.atleast_2d(x.T).T
+    p = int(round(pause_time * fs))
+    f = max(1, int(round(fade_seconds * fs)))
+    hold = int(round(hold_seconds * fs))
+    model = MultiChannelFreeze(x, fs, p, **kw)
+    frozen = model.render(hold + f)
+
+    fin, fout = equal_power_fade(f)
+    head = x[:p]
+    # Fade from the original (continuing past p) into the frozen sound
+    orig_after = x[p:p + f]
+    if len(orig_after) < f:
+        orig_after = np.pad(orig_after, ((0, f - len(orig_after)), (0, 0)))
+    into = orig_after * fout[:, None] + frozen[:f] * fin[:, None]
+    middle = frozen[f:hold]
+    # Fade from the frozen sound back into the original from the pause point
+    back_orig = x[p:p + f]
+    if len(back_orig) < f:
+        back_orig = np.pad(back_orig, ((0, f - len(back_orig)), (0, 0)))
+    back = frozen[hold:hold + f] * fout[:, None] + back_orig * fin[:, None]
+    tail = x[p + f:]
+    y = np.concatenate([head, into, middle, back, tail])
+    return y, model
