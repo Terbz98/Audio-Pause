@@ -68,7 +68,8 @@ def main():
     ref = info["mag_db"].max()
     ax[1].plot(f_axis, info["mag_db"] - ref, lw=0.8, label="frame spectrum")
     ax[1].plot(m0.f_an, 10 * np.log10(m0.res_pow + 1e-24) - ref, lw=0.8,
-               label="residual (noise part), median of frames")
+               label="residual (noise part), held hit" if m0.hit
+               else "residual (noise part), median of frames")
     pk_db = 20 * np.log10(m0.amps * info["window"].sum() / 2 + 1e-12) - ref
     ax[1].plot(m0.freqs, pk_db, "x", color="k", ms=5,
                label=f"sinusoids ({len(m0.freqs)})")

@@ -1,11 +1,17 @@
 """
 Audio Pause - live player.
 
-Open a sound file and press Play. Press Pause (or the space bar):
+Press Record and make a sound; press Stop rec (or the space bar) and the
+last instant of the recording is held until you press Stop (silence) or
+Play (replays the recording). Or open a sound file and press Play.
+Press Pause (or the space bar):
   - "Audio Pause" ON : the sound sustains (Sine + Noise freeze) until you
                        press Play again, then playback continues from the
                        pause point.
   - "Audio Pause" OFF: an ordinary pause (the sound just stops).
+  - "Hold hits" ON   : if you pause just after a click or drum hit, the hit
+                       is held as a hiss at its own loudness instead of
+                       fading to (almost) silence.
 
 Run from the Final Project folder:
   .venv/bin/python -m audiopause.player [file.wav]
@@ -39,9 +45,14 @@ class Engine:
         self.freeze = None           # MultiChannelFreeze while frozen
         self.fade = None             # (kind, index, length) during a cross-fade
         self.audio_pause = True
+        self.hold_hits = True
         self.resume_pos = 0
         self.lock = threading.Lock()
         self.stream = None
+        self.in_stream = None
+        self.recording = False
+        self.rec_blocks = []
+        self.rec_fs = 44100
 
     # ---------------- file ----------------
     def load(self, path):
@@ -51,10 +62,14 @@ class Engine:
             self.x = x.astype(np.float64)
             self.fs = fs
             self.pos = 0
+            self.resume_pos = 0
             self.state = "stopped"
             self.freeze = None
             self.fade = None
-        self.stream = sd.OutputStream(samplerate=fs, channels=x.shape[1],
+        self._start_output(fs, x.shape[1])
+
+    def _start_output(self, fs, channels):
+        self.stream = sd.OutputStream(samplerate=fs, channels=channels,
                                       blocksize=BLOCK, callback=self._callback)
         self.stream.start()
 
@@ -63,6 +78,71 @@ class Engine:
             self.stream.stop()
             self.stream.close()
             self.stream = None
+
+    # ---------------- microphone ----------------
+    def record_start(self):
+        """Start recording from the microphone. Playback is stopped first so
+        the speakers do not feed back into the microphone."""
+        self.stop_stream()
+        with self.lock:
+            self.state = "stopped"
+            self.freeze = None
+            self.fade = None
+        self.rec_fs = int(sd.query_devices(kind="input")["default_samplerate"])
+        self.rec_blocks = []
+        self.in_stream = sd.InputStream(samplerate=self.rec_fs, channels=1,
+                                        blocksize=BLOCK, callback=self._in_callback)
+        self.in_stream.start()
+        self.recording = True
+
+    def _in_callback(self, indata, frames, time, status):
+        self.rec_blocks.append(indata.copy())
+
+    def recorded_seconds(self):
+        return sum(len(b) for b in self.rec_blocks) / self.rec_fs if self.recording else 0.0
+
+    def record_stop(self):
+        """Stop recording. The last instant of the recording is held (Audio
+        Pause) until Play (replays the recording) or Stop is pressed.
+        Returns the peak level of the recording (0 means nothing came in)."""
+        self.in_stream.stop()
+        self.in_stream.close()
+        self.in_stream = None
+        self.recording = False
+        x = (np.concatenate(self.rec_blocks) if self.rec_blocks
+             else np.zeros((1, 1))).astype(np.float64)
+        return self.finish_recording(x, self.rec_fs)
+
+    def finish_recording(self, x, fs):
+        with self.lock:
+            self.x, self.fs = x, fs
+            self.pos = len(x)
+            self.resume_pos = len(x)
+            self.state = "stopped"
+            self.freeze = None
+            self.fade = None
+            use_freeze = self.audio_pause
+        if use_freeze and len(x) > 0.1 * fs:
+            model = MultiChannelFreeze(x, fs, len(x), hold_hits=self.hold_hits)
+            with self.lock:
+                self.freeze = model
+                # fade from the (silent) end of the recording into the hold
+                self.fade = ("into_freeze", 0, self._fade_len())
+                self.state = "frozen"
+        self._start_output(fs, x.shape[1])
+        return float(np.abs(x).max())
+
+    def stop(self):
+        """Silence everything (also ends a held sound); Play starts again
+        from the beginning."""
+        with self.lock:
+            if self.x is None:
+                return
+            self.state = "stopped"
+            self.freeze = None
+            self.fade = None
+            self.pos = 0
+            self.resume_pos = 0
 
     # ---------------- controls ----------------
     def play(self):
@@ -85,9 +165,10 @@ class Engine:
                 return
             p = self.pos
             use_freeze = self.audio_pause
+            hold_hits = self.hold_hits
         if use_freeze:
             # Analysis takes a few ms; do it outside the lock.
-            model = MultiChannelFreeze(self.x, self.fs, p)
+            model = MultiChannelFreeze(self.x, self.fs, p, hold_hits=hold_hits)
             with self.lock:
                 if self.state != "playing":
                     return
@@ -204,12 +285,15 @@ class App:
         self.root = root
         self.engine = Engine()
         root.title("Audio Pause")
-        root.geometry("640x260")
+        root.geometry("700x260")
         root.minsize(480, 220)
 
         top = tk.Frame(root, padx=12, pady=10)
         top.pack(fill="x")
         tk.Button(top, text="Open…", command=self.open).pack(side="left")
+        self.rec_btn = tk.Button(top, text="● Record", width=10, fg="#c0392b",
+                                 command=self.record)
+        self.rec_btn.pack(side="left", padx=(8, 0))
         self.file_label = tk.Label(top, text="No file", anchor="w")
         self.file_label.pack(side="left", padx=10, fill="x", expand=True)
 
@@ -223,9 +307,14 @@ class App:
         self.play_btn = tk.Button(bottom, text="▶ Play", width=10,
                                   command=self.toggle)
         self.play_btn.pack(side="left")
+        tk.Button(bottom, text="■ Stop", width=7,
+                  command=self.stop).pack(side="left", padx=(6, 0))
         self.mode = tk.BooleanVar(value=True)
         tk.Checkbutton(bottom, text="Audio Pause (sustain on pause)",
                        variable=self.mode, command=self.on_mode).pack(side="left", padx=12)
+        self.hits = tk.BooleanVar(value=True)
+        tk.Checkbutton(bottom, text="Hold hits", variable=self.hits,
+                       command=self.on_hits).pack(side="left")
         self.time_label = tk.Label(bottom, text="0.00 / 0.00 s")
         self.time_label.pack(side="right")
         self.status = tk.Label(root, text="Space = play / pause", fg="#666")
@@ -253,9 +342,39 @@ class App:
         self.file_label.config(text=os.path.basename(path))
         self.draw_wave()
 
+    def record(self):
+        e = self.engine
+        if e.recording:
+            peak = e.record_stop()
+            self.file_label.config(text=f"Recording ({len(e.x) / e.fs:.1f} s)")
+            self.rec_btn.config(text="● Record")
+            self.draw_wave()
+            if peak == 0:
+                messagebox.showwarning(
+                    "Audio Pause",
+                    "Nothing was recorded (silence).\nAllow microphone access for "
+                    "this app (Terminal / VS Code) in System Settings > "
+                    "Privacy & Security > Microphone, then try again.")
+            return
+        try:
+            e.record_start()
+        except Exception as exc:
+            messagebox.showerror("Audio Pause", f"Could not open the microphone:\n{exc}")
+            return
+        self.rec_btn.config(text="■ Stop rec")
+        self.file_label.config(text="Recording…")
+        self.canvas.delete("wave")
+
+    def stop(self):
+        if self.engine.recording:
+            self.record()
+        self.engine.stop()
+
     def toggle(self):
         e = self.engine
-        if e.state == "playing":
+        if e.recording:
+            self.record()
+        elif e.state == "playing":
             e.pause()
         else:
             e.play()
@@ -263,11 +382,17 @@ class App:
     def on_mode(self):
         self.engine.audio_pause = self.mode.get()
 
+    def on_hits(self):
+        self.engine.hold_hits = self.hits.get()
+
     def on_click(self, event):
         w = max(self.canvas.winfo_width(), 1)
         self.engine.seek(event.x / w)
 
     def quit(self):
+        if self.engine.recording:
+            self.engine.in_stream.stop()
+            self.engine.in_stream.close()
         self.engine.stop_stream()
         self.root.destroy()
 
@@ -306,6 +431,8 @@ class App:
         status = {"frozen": "Paused - sound sustained (Sine + Noise)",
                   "paused": "Paused - silent",
                   "playing": "Playing", "stopped": "Stopped"}[e.state]
+        if e.recording:
+            status = f"● Recording {e.recorded_seconds():.1f} s - press Space or Stop rec"
         self.status.config(text=f"{status}   ·   Space = play / pause")
         self.time_label.config(text=f"{t:.2f} / {total:.2f} s")
         self.root.after(30, self.tick)

@@ -173,6 +173,14 @@ def residual_power(frame, fs, nfft, max_peaks=100, min_sep_hz=30.0,
     return 10 ** (p_db / 10), w
 
 
+def spectral_flatness(power, fs, f_lo=100.0, f_hi=10000.0):
+    """Geometric mean / arithmetic mean of a power spectrum between f_lo and
+    f_hi: near 1 for white noise and clicks, near 0 for tones."""
+    f = np.arange(len(power)) * fs / 2 / (len(power) - 1)
+    v = power[(f > f_lo) & (f < min(fs / 2, f_hi))] + 1e-30
+    return float(np.exp(np.mean(np.log(v))) / np.mean(v))
+
+
 def smooth(v, width):
     if width <= 1:
         return v
@@ -222,7 +230,8 @@ class FreezeModel:
 
     def __init__(self, x, fs, pause_index, max_peaks=100, min_sep_hz=30.0,
                  range_db=70.0, noise_seconds=0.1, frame_seconds="auto",
-                 use_sines=True, use_noise=True, seed=None):
+                 use_sines=True, use_noise=True, hold_hits=True,
+                 hit_seconds=0.25, seed=None):
         self.fs = fs
         if frame_seconds == "auto":
             frame_seconds = choose_frame_seconds(x, fs, pause_index, max_peaks,
@@ -271,6 +280,39 @@ class FreezeModel:
         cap = rms_of(frames[0]) * np.sqrt(2)
         if rms_of(res_pow) > cap:
             res_pow = res_pow * (cap / rms_of(res_pow)) ** 2
+
+        # ---- Hold hits: a click or drum hit just before the pause ----
+        # The median above ignores short events, so pausing just after a
+        # click or a snare would sustain (almost) silence. Hold the hit when
+        #   - the sinusoids explain less than half of the last frame,
+        #   - one residual frame in the last hit_seconds is more than 6 dB
+        #     louder than the steady estimate, and
+        #   - that frame is broadband (spectral flatness above 0.2), as clicks
+        #     and drum hits are. Bird chirps and voiced speech are narrowband
+        #     and stay as they were.
+        # The hit is then held as a hiss with its own colour, at the RMS level
+        # of the samples in that frame.
+        self.hit = False
+        if hold_hits:
+            # (a silent last frame counts as "no sinusoids": a gap between clicks)
+            sine_frac = (np.sum(amps ** 2) / 2 / np.mean(frame ** 2)
+                         if np.mean(frame ** 2) > 0 else 0.0)
+            n_hit = max(n_frames, int(hit_seconds * fs / hop))
+            hit_frames = list(frames)
+            for i in range(n_frames, n_hit):
+                seg = _segment(x, pause_index - i * hop, n)
+                hit_frames.append(residual_power(seg, fs, nfft, max_peaks,
+                                                 min_sep_hz, range_db)[0])
+            levels = [rms_of(pw) for pw in hit_frames]
+            k = int(np.argmax(levels))
+            if (sine_frac < 0.5 and levels[k] > 2 * rms_of(res_pow)
+                    and spectral_flatness(hit_frames[k], fs) > 0.2):
+                # The window weights a click at the frame centre more than the
+                # rest of the frame, so set the level from the raw samples.
+                raw = _segment(x, pause_index - k * hop, n)
+                target = min(np.sqrt(np.mean(raw ** 2)), levels[k])
+                res_pow = hit_frames[k] * (target / levels[k]) ** 2
+                self.hit = True
         self.noise_rms = rms_of(res_pow)
         # Noise envelope at the synthesis resolution (frame length n)
         env = np.sqrt(res_pow)
