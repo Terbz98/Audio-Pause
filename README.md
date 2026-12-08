@@ -19,17 +19,41 @@ At the pause point, the audio just before it is split by a **Sine + Noise decomp
 The frame length is chosen per pause point: long frames resolve close harmonics in voices and
 instruments, and short frames follow fast frequency sweeps such as bird chirps.
 
+**Hold hits.** A click or drum hit is neither a sinusoid nor stationary noise, so pausing just
+after one would leave almost silence. When the sound before the pause is mostly not sinusoidal
+and contains a short, loud, broadband event, that event is held as a hiss at its own loudness.
+Voices, instruments and bird song are not affected.
+
 ## Run it
+
+Set up once:
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m audiopause.player path/to/sound.wav
 ```
 
-Press **Space** to play or pause. Untick *Audio Pause* to compare with an ordinary pause.
+Then open `run_audio_pause.py` and press **Run** (it uses `.venv` automatically), or:
 
-Offline tools:
+```bash
+.venv/bin/python run_audio_pause.py
+```
+
+In the app:
+
+| Control | What it does |
+| --- | --- |
+| **● Record** / **■ Stop rec** | Record from the microphone. When you stop, the last instant of the recording keeps sounding. |
+| **▶ Play** / **⏸ Pause** (Space) | Play the recording or an opened file. Pausing holds the sound at that instant. |
+| **■ Stop** | Silence everything. |
+| **Open…** | Load a sound file (WAV, FLAC, OGG, AIFF). |
+| *Audio Pause* | Untick for an ordinary, silent pause, to compare. |
+| *Hold hits* | Hold clicks and drum hits as described above. |
+
+On macOS, allow microphone access for the app you run it from (Terminal or VS Code) the first
+time you record.
+
+Offline tools (or set `MODE` in `run_audio_pause.py`):
 
 ```bash
 .venv/bin/python scripts/offline_demo.py sound.wav 1.2 2      # pause at 1.2 s for 2 s -> results/
@@ -40,8 +64,9 @@ Offline tools:
 
 | Path | What it is |
 | --- | --- |
+| `run_audio_pause.py` | Press-Run launcher: player, offline demo or level check |
 | `audiopause/freeze.py` | Sine + Noise analysis and the sustained synthesis |
-| `audiopause/player.py` | Live player (tkinter + sounddevice) |
+| `audiopause/player.py` | Live player with recording (tkinter + sounddevice) |
 | `scripts/offline_demo.py` | Inserts an audio pause into a file; writes WAVs and a figure |
 | `scripts/evaluate_levels.py` | Checks that the sustained sound is as loud as the original |
 
