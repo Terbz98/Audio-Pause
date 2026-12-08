@@ -145,7 +145,7 @@ def analyze_sines(frame, fs, nfft, max_peaks=100, min_sep_hz=30.0, range_db=70.0
 # ----------------------------------------------------------------------------
 
 def residual_power(frame, fs, nfft, max_peaks=100, min_sep_hz=30.0,
-                   range_db=70.0, lobe_bins=None):
+                   range_db=70.0, lobe_bins=None, analysis=None):
     """Power spectrum of one frame with the sinusoidal part removed.
 
     Step 1: the measured sinusoids are synthesized and subtracted from the
@@ -153,10 +153,12 @@ def residual_power(frame, fs, nfft, max_peaks=100, min_sep_hz=30.0,
     Step 2: what is left under each peak's main lobe is replaced by a straight
     line (in dB) between the bins just outside the lobe, so the noise floor
     stays continuous.
+    `analysis` can pass in the result of analyze_sines for this frame.
     """
     n = len(frame)
-    amps, freqs, phases, info = analyze_sines(frame, fs, nfft, max_peaks,
-                                              min_sep_hz, range_db)
+    if analysis is None:
+        analysis = analyze_sines(frame, fs, nfft, max_peaks, min_sep_hz, range_db)
+    amps, freqs, phases, info = analysis
     # Phases are measured at the frame centre (index n // 2)
     t = np.arange(n) - n // 2
     sines = (amps[:, None] * np.cos(2 * np.pi * freqs[:, None] / fs * t

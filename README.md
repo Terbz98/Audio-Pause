@@ -24,6 +24,12 @@ after one would leave almost silence. When the sound before the pause is mostly 
 and contains a short, loud, broadband event, that event is held as a hiss at its own loudness.
 Voices, instruments and bird song are not affected.
 
+**Slow motion.** The same model can also move through the sound slowly instead of stopping. Every
+synthesis hop, the analysis position moves only *speed* × hop samples, and that frame's sinusoids
+and noise are resynthesized by overlap-add. Each sinusoid is connected to the nearest one in the
+previous frame and its phase continues it, so the pitch stays the same and only time is stretched.
+Speed 1.0 plays the original; as the speed approaches 0, slow motion approaches the pause.
+
 ## Run it
 
 Set up once:
@@ -49,6 +55,8 @@ In the app:
 | **Open…** | Load a sound file (WAV, FLAC, OGG, AIFF). |
 | *Audio Pause* | Untick for an ordinary, silent pause, to compare. |
 | *Hold hits* | Hold clicks and drum hits as described above. |
+| **Speed** slider | 1.0 = normal; lower = slow motion at the same pitch. Can be moved while playing. |
+| Live spectrogram | Scrolling spectrogram (0–8 kHz) of what you hear, or of the microphone while recording. A held sound shows as flat lines. |
 
 On macOS, allow microphone access for the app you run it from (Terminal or VS Code) the first
 time you record.
@@ -66,7 +74,8 @@ Offline tools (or set `MODE` in `run_audio_pause.py`):
 | --- | --- |
 | `run_audio_pause.py` | Press-Run launcher: player, offline demo or level check |
 | `audiopause/freeze.py` | Sine + Noise analysis and the sustained synthesis |
-| `audiopause/player.py` | Live player with recording (tkinter + sounddevice) |
+| `audiopause/slowmo.py` | Slow motion with the same Sine + Noise model |
+| `audiopause/player.py` | Live player with recording, speed control and live spectrogram (tkinter + sounddevice) |
 | `scripts/offline_demo.py` | Inserts an audio pause into a file; writes WAVs and a figure |
 | `scripts/evaluate_levels.py` | Checks that the sustained sound is as loud as the original |
 
