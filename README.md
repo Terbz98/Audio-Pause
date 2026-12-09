@@ -32,10 +32,13 @@ Speed 1.0 plays the original; as the speed approaches 0, slow motion approaches 
 
 ## Run it
 
-Set up once:
+Set up once, with Python 3.10 or newer and Tk 8.6 or newer. On macOS, Apple's built-in
+`python3` has Tk 8.5, which leaves the waveform, speed slider and spectrogram blank, so use
+Homebrew's Python:
 
 ```bash
-python3 -m venv .venv
+brew install python@3.12 python-tk@3.12
+python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
