@@ -16,6 +16,10 @@ At the pause point, the audio just before it is split by a **Sine + Noise decomp
 2. **Stationary noise part**: the residual after the sinusoids are subtracted. Its spectral
    envelope (median over a few frames) shapes new random noise, synthesized by overlap-add.
 
+3. **Level match**: both parts are scaled to the level of the last 20 ms before the pause.
+   The analysis window weights the middle of the frame, so without this a sound that starts or
+   stops inside the frame would be held too quiet or too loud.
+
 The frame length is chosen per pause point: long frames resolve close harmonics in voices and
 instruments, and short frames follow fast frequency sweeps such as bird chirps.
 

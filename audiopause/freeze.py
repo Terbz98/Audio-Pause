@@ -12,6 +12,10 @@ split into two parts (Sine + Noise decomposition):
      removed (the residual). Its magnitude envelope is averaged over a few
      frames, and new noise with that envelope is synthesized forever.
 
+  3. Level match: both parts are scaled to the level of the last 20 ms
+     before the pause, so a sound that starts or stops inside the frame is
+     held at the level that was just heard.
+
 Sustaining both parts is like slowing the sound down indefinitely.
 """
 
@@ -233,7 +237,8 @@ class FreezeModel:
     def __init__(self, x, fs, pause_index, max_peaks=100, min_sep_hz=30.0,
                  range_db=70.0, noise_seconds=0.1, frame_seconds="auto",
                  use_sines=True, use_noise=True, hold_hits=True,
-                 hit_seconds=0.25, seed=None):
+                 hit_seconds=0.25, level_seconds=0.02, max_boost_db=12.0,
+                 max_cut_db=30.0, seed=None):
         self.fs = fs
         if frame_seconds == "auto":
             frame_seconds = choose_frame_seconds(x, fs, pause_index, max_peaks,
@@ -331,6 +336,30 @@ class FreezeModel:
         self._tail = np.zeros(n // 2)
         self._noise_gain = 1.0
         self._noise_gain = self._calibrate_noise()
+
+        # ---- 3. Level match ----
+        # The Hann window weights the middle of the frame, so the model has
+        # the level of the sound about half a frame before the pause. When a
+        # sound starts or stops inside the frame, that is not what was heard
+        # just before the pause. Scale the held sound to the RMS level of the
+        # last level_seconds. A boost is limited to max_boost_db: if a sound
+        # starts right at the pause, the frame holds mostly the sound before
+        # it, and boosting that a lot would make a loud sound of the wrong
+        # colour. A held hit (above) keeps its own level.
+        self.level_gain = 1.0
+        L = min(int(round(level_seconds * fs)), pause_index)
+        if L > 0 and not self.hit:
+            target = np.sqrt(np.mean(np.asarray(x[pause_index - L:pause_index],
+                                                dtype=np.float64) ** 2))
+            model = np.sqrt(np.sum(amps ** 2) / 2 * use_sines
+                            + self.noise_rms ** 2 * use_noise)
+            if model > 0:
+                g = np.clip(target / model, 10 ** (-max_cut_db / 20),
+                            10 ** (max_boost_db / 20))
+                self.level_gain = float(g)
+                self.amps = self.amps * g
+                self.noise_rms *= g
+                self._noise_gain *= g
 
     # -- noise synthesis by overlap-add of random-phase frames --
     def _noise_frame(self):
