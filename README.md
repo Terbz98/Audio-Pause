@@ -59,7 +59,7 @@ In the app:
 | *Audio Pause* | Untick for an ordinary, silent pause, to compare. |
 | *Hold hits* | Hold clicks and drum hits as described above. |
 | **Speed** slider | 1.0 = normal; lower = slow motion at the same pitch. Can be moved while playing. |
-| Live spectrogram | Scrolling spectrogram (0–8 kHz) of what you hear, or of the microphone while recording. A held sound shows as flat lines. |
+| Spectrogram | Under the waveform: the spectrogram (0–8 kHz) of the whole opened file or recording, with the play position on it. Click it to jump, like the waveform. |
 
 On macOS, allow microphone access for the app you run it from (Terminal or VS Code) the first
 time you record.
@@ -78,7 +78,7 @@ Offline tools (or set `MODE` in `run_audio_pause.py`):
 | `run_audio_pause.py` | Press-Run launcher: player, offline demo or level check |
 | `audiopause/freeze.py` | Sine + Noise analysis and the sustained synthesis |
 | `audiopause/slowmo.py` | Slow motion with the same Sine + Noise model |
-| `audiopause/player.py` | Live player with recording, speed control and live spectrogram (tkinter + sounddevice) |
+| `audiopause/player.py` | Live player with recording, speed control and spectrogram (tkinter + sounddevice) |
 | `scripts/offline_demo.py` | Inserts an audio pause into a file; writes WAVs and a figure |
 | `scripts/evaluate_levels.py` | Checks that the sustained sound is as loud as the original |
 

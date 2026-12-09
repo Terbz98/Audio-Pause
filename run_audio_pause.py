@@ -12,7 +12,7 @@ settings below to choose what happens:
                                   pause it anywhere and that instant is held.
                     Space = play / pause (or stop recording).
                     Speed slider below 1.0 -> slow motion, same pitch.
-                    The live spectrogram shows what you hear.
+                    The spectrogram of the whole sound is under the waveform.
                     "Audio Pause" unticked -> an ordinary (silent) pause.
                     Open... plays a sound file instead of a recording.
   MODE = "offline"  pauses SOUND_FILE at PAUSE_TIME for HOLD_SECONDS and

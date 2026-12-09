@@ -13,8 +13,8 @@ Press Pause (or the space bar):
                        is held as a hiss at its own loudness instead of
                        fading to (almost) silence.
 Speed below 1.0 plays in slow motion with the same Sine + Noise model
-(pitch stays the same). The live spectrogram shows what you hear (or the
-microphone while recording).
+(pitch stays the same). Under the waveform is the spectrogram of the whole
+sound (the opened file or the recording), with the play position on it.
 
 Run from the Final Project folder:
   .venv/bin/python -m audiopause.player [file.wav]
@@ -35,7 +35,6 @@ from audiopause.slowmo import MultiChannelSlowMotion, choose_slowmo_frame_second
 
 BLOCK = 512            # samples per audio callback
 FADE_SECONDS = 0.03    # cross-fade between the original and the frozen sound
-RING = 1 << 17         # samples kept for the live spectrogram
 
 
 class Engine:
@@ -63,10 +62,6 @@ class Engine:
         self.recording = False
         self.rec_blocks = []
         self.rec_fs = 44100
-        # What is heard (or recorded), for the live spectrogram
-        self.ring = np.zeros(RING)
-        self.ring_w = 0              # total samples written
-        self.ring_fs = 44100
 
     # ---------------- file ----------------
     def load(self, path):
@@ -88,7 +83,6 @@ class Engine:
         self._start_output(fs, x.shape[1])
 
     def _start_output(self, fs, channels):
-        self.ring_fs = fs
         self.stream = sd.OutputStream(samplerate=fs, channels=channels,
                                       blocksize=BLOCK, callback=self._callback)
         self.stream.start()
@@ -111,7 +105,6 @@ class Engine:
             self.slow = None
             self.src_fade = None
         self.rec_fs = int(sd.query_devices(kind="input")["default_samplerate"])
-        self.ring_fs = self.rec_fs
         self.rec_blocks = []
         self.in_stream = sd.InputStream(samplerate=self.rec_fs, channels=1,
                                         blocksize=BLOCK, callback=self._in_callback)
@@ -120,7 +113,6 @@ class Engine:
 
     def _in_callback(self, indata, frames, time, status):
         self.rec_blocks.append(indata.copy())
-        self._tap(indata)
 
     def recorded_seconds(self):
         return sum(len(b) for b in self.rec_blocks) / self.rec_fs if self.recording else 0.0
@@ -298,17 +290,9 @@ class Engine:
         self.slow = None
         self.src_fade = None
 
-    def _tap(self, out):
-        m = out.mean(axis=1) if out.ndim == 2 else out
-        idx = (self.ring_w + np.arange(len(m))) % RING
-        self.ring[idx] = m
-        self.ring_w += len(m)
-
     def _callback(self, outdata, frames, time, status):
         with self.lock:
-            out = self._render(frames)
-        outdata[:] = out
-        self._tap(out)
+            outdata[:] = self._render(frames)
 
     def _render(self, frames):
         if self.x is None or self.state == "stopped":
@@ -373,73 +357,64 @@ def gains(start, count, length):
     return np.sin(0.5 * np.pi * t)
 
 
-class LiveSpectrogram:
-    """Scrolling spectrogram of the engine's ring buffer on a tk canvas:
-    time runs to the left, 0 Hz at the bottom, up to 8 kHz at the top."""
+def spectrogram_image(x, fs, width, height, f_max=8000.0, range_db=80.0):
+    """Spectrogram of the whole sound as an RGB image (height, width, 3):
+    one column per pixel across the sound, 0 Hz at the bottom, up to f_max
+    (or fs/2) at the top, the loudest point of the sound at full colour."""
+    nfft = int(2 ** round(np.log2(0.03 * fs)))           # ~30 ms frames
+    win = np.hanning(nfft)
+    xp = np.pad(x, (nfft // 2, nfft // 2))
+    centres = np.linspace(0, len(x) - 1, width).astype(int)
+    frames = np.stack([xp[c:c + nfft] for c in centres]) * win
+    mag_db = 20 * np.log10(np.abs(np.fft.rfft(frames, axis=1)) + 1e-12)
+    f_top = min(f_max, fs / 2)
+    rows = np.linspace(f_top, 0, height)                 # top row = f_top
+    bins = np.clip(np.round(rows / fs * nfft).astype(int), 0, nfft // 2)
+    db = mag_db[:, bins].T                               # (height, width)
+    v = np.clip((db - (db.max() - range_db)) / range_db, 0, 1)
+    return SPEC_LUT[(v * 255).astype(int)]
 
-    F_MAX = 8000.0
-    DB_LO, DB_HI = -100.0, -20.0
 
-    def __init__(self, canvas, engine, width, height):
-        self.canvas, self.engine = canvas, engine
-        self.W, self.H = width, height
-        self.img = np.zeros((height, width, 3), dtype=np.uint8)
+# magma-like colour map (dark -> purple -> orange -> pale yellow)
+_stops = np.array([[0, 0, 4], [80, 18, 123], [182, 54, 121],
+                   [251, 136, 97], [252, 253, 191]], dtype=float)
+SPEC_LUT = np.stack([np.interp(np.linspace(0, 1, 256), np.linspace(0, 1, 5), _stops[:, c])
+                     for c in range(3)], axis=1).astype(np.uint8)
+
+
+class FileSpectrogram:
+    """Spectrogram of the opened file or the last recording on a tk canvas.
+    The App draws the play position over it, as on the waveform."""
+
+    def __init__(self, canvas):
+        self.canvas = canvas
         self.photo = None
+        self.x, self.fs = None, None
         self.item = canvas.create_image(0, 0, anchor="nw")
-        self.read = engine.ring_w
-        self.fs = None
-        # magma-like colour map (dark -> purple -> orange -> pale yellow)
-        stops = np.array([[0, 0, 4], [80, 18, 123], [182, 54, 121],
-                          [251, 136, 97], [252, 253, 191]], dtype=float)
-        t = np.linspace(0, 1, 256)
-        self.lut = np.stack([np.interp(t, np.linspace(0, 1, 5), stops[:, c])
-                             for c in range(3)], axis=1).astype(np.uint8)
-        self._labels()
+        canvas.bind("<Configure>", lambda e: self.draw())
 
-    def _labels(self):
+    def set_signal(self, x, fs):
+        self.x, self.fs = (None, None) if x is None else (x.mean(axis=1), fs)
+        self.draw()
+
+    def draw(self, message=None):
         c = self.canvas
         c.delete("axis")
-        c.create_text(4, 2, anchor="nw", fill="#ddd", font=("Helvetica", 9),
-                      text="8 kHz", tags="axis")
-        c.create_text(4, self.H - 2, anchor="sw", fill="#ddd", font=("Helvetica", 9),
-                      text="0 Hz", tags="axis")
-        c.create_text(self.W - 4, 2, anchor="ne", fill="#ddd", font=("Helvetica", 9),
-                      text="Live spectrogram (what you hear)", tags="axis")
-
-    def _setup(self, fs):
-        self.fs = fs
-        self.hop = max(1, int(round(0.01 * fs)))           # one column per 10 ms
-        self.nfft = int(2 ** round(np.log2(0.04 * fs)))    # ~40 ms window
-        self.win = np.hanning(self.nfft)
-        f_top = min(self.F_MAX, fs / 2)
-        rows = np.linspace(f_top, 0, self.H)               # top row = f_top
-        self.bins = np.clip(np.round(rows / fs * self.nfft).astype(int), 0, self.nfft // 2)
-        self.read = max(self.engine.ring_w - self.nfft, 0)
-
-    def update(self):
-        e = self.engine
-        if self.fs != e.ring_fs:
-            self._setup(e.ring_fs)
-        w = e.ring_w
-        if w - self.read > RING - self.nfft:               # fell behind: skip ahead
-            self.read = w - self.nfft
-        cols = []
-        while self.read + self.nfft <= w and len(cols) < self.W:
-            idx = (self.read + np.arange(self.nfft)) % RING
-            spec = np.abs(np.fft.rfft(e.ring[idx] * self.win)) * 2 / self.win.sum()
-            db = 20 * np.log10(spec[self.bins] + 1e-12)
-            v = np.clip((db - self.DB_LO) / (self.DB_HI - self.DB_LO), 0, 1)
-            cols.append(self.lut[(v * 255).astype(int)])
-            self.read += self.hop
-        if not cols:
+        w, h = max(c.winfo_width(), 2), max(c.winfo_height(), 2)
+        if self.x is None or message:
+            self.photo = None
+            c.itemconfig(self.item, image="")
+            c.create_text(w / 2, h / 2, fill="#888", tags="axis",
+                          text=message or "Spectrogram of the opened file or recording")
             return
-        k = len(cols)
-        self.img[:, :-k] = self.img[:, k:]
-        self.img[:, -k:] = np.stack(cols, axis=1)
-        ppm = b"P6 %d %d 255 " % (self.W, self.H) + self.img.tobytes()
-        self.photo = tk.PhotoImage(data=ppm, format="PPM")
-        self.canvas.itemconfig(self.item, image=self.photo)
-        self.canvas.tag_raise("axis")
+        img = spectrogram_image(self.x, self.fs, w, h)
+        self.photo = tk.PhotoImage(data=b"P6 %d %d 255 " % (w, h) + img.tobytes(),
+                                   format="PPM")
+        c.itemconfig(self.item, image=self.photo)
+        top = min(8000, self.fs // 2)
+        for y, anchor, text in ((2, "nw", f"{top / 1000:g} kHz"), (h - 2, "sw", "0 Hz")):
+            c.create_text(4, y, anchor=anchor, fill="#ddd", font=("Helvetica", 9),
+                          text=text, tags="axis")
 
 
 class App:
@@ -463,6 +438,11 @@ class App:
         self.canvas.pack(fill="x", padx=12)
         self.canvas.bind("<Button-1>", self.on_click)
         self.canvas.bind("<Configure>", lambda e: self.draw_wave())
+
+        self.spec_canvas = tk.Canvas(root, height=170, bg="#000", highlightthickness=0)
+        self.spec_canvas.pack(fill="x", padx=12, pady=(4, 0))
+        self.spec_canvas.bind("<Button-1>", self.on_click)
+        self.spec = FileSpectrogram(self.spec_canvas)
 
         bottom = tk.Frame(root, padx=12, pady=10)
         bottom.pack(fill="x")
@@ -490,12 +470,6 @@ class App:
         tk.Label(speed_row, text="1.0 = normal, lower = slow motion (same pitch)",
                  fg="#666").pack(side="left")
 
-        SPEC_W, SPEC_H = 676, 170
-        self.spec_canvas = tk.Canvas(root, width=SPEC_W, height=SPEC_H, bg="#000",
-                                     highlightthickness=0)
-        self.spec_canvas.pack(padx=12, pady=(6, 0), anchor="w")
-        self.spec = LiveSpectrogram(self.spec_canvas, self.engine, SPEC_W, SPEC_H)
-
         self.status = tk.Label(root, text="Space = play / pause", fg="#666")
         self.status.pack(anchor="w", padx=12, pady=(4, 0))
 
@@ -520,6 +494,7 @@ class App:
             return
         self.file_label.config(text=os.path.basename(path))
         self.draw_wave()
+        self.spec.set_signal(self.engine.x, self.engine.fs)
 
     def record(self):
         e = self.engine
@@ -528,6 +503,7 @@ class App:
             self.file_label.config(text=f"Recording ({len(e.x) / e.fs:.1f} s)")
             self.rec_btn.config(text="● Record")
             self.draw_wave()
+            self.spec.set_signal(e.x, e.fs)
             if peak == 0:
                 messagebox.showwarning(
                     "Audio Pause",
@@ -543,6 +519,7 @@ class App:
         self.rec_btn.config(text="■ Stop rec")
         self.file_label.config(text="Recording…")
         self.canvas.delete("wave")
+        self.spec.draw(message="Recording… the spectrogram appears when you press Stop rec")
 
     def stop(self):
         if self.engine.recording:
@@ -568,7 +545,7 @@ class App:
         self.engine.set_speed(float(value))
 
     def on_click(self, event):
-        w = max(self.canvas.winfo_width(), 1)
+        w = max(event.widget.winfo_width(), 1)
         self.engine.seek(event.x / w)
 
     def quit(self):
@@ -599,14 +576,14 @@ class App:
     def tick(self):
         e = self.engine
         t, total = e.position()
-        c = self.canvas
-        c.delete("head")
-        if total > 0:
-            xpos = (e.resume_pos / e.fs if e.state in ("frozen", "paused")
-                    else t) / total * c.winfo_width()
-            color = "#ffcc33" if e.state == "frozen" else "white"
-            c.create_line(xpos, 0, xpos, c.winfo_height(), fill=color,
-                          width=2, tags="head")
+        for c in (self.canvas, self.spec_canvas):
+            c.delete("head")
+            if total > 0 and not e.recording:
+                xpos = (e.resume_pos / e.fs if e.state in ("frozen", "paused")
+                        else t) / total * c.winfo_width()
+                color = "#ffcc33" if e.state == "frozen" else "white"
+                c.create_line(xpos, 0, xpos, c.winfo_height(), fill=color,
+                              width=2, tags="head")
         labels = {"playing": "⏸ Pause", "frozen": "▶ Play",
                   "paused": "▶ Play", "stopped": "▶ Play"}
         self.play_btn.config(text=labels[e.state])
@@ -619,7 +596,6 @@ class App:
             status = f"● Recording {e.recorded_seconds():.1f} s - press Space or Stop rec"
         self.status.config(text=f"{status}   ·   Space = play / pause")
         self.time_label.config(text=f"{t:.2f} / {total:.2f} s")
-        self.spec.update()
         self.root.after(30, self.tick)
 
 
