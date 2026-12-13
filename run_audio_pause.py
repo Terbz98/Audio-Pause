@@ -5,7 +5,7 @@ Open this file in VS Code (or any Python editor) and press Run. Change the
 settings below to choose what happens:
 
   MODE = "player"   opens the Audio Pause app.
-                    ● Record   -> records from the microphone.
+                    ● Rec      -> records from the microphone.
                     ■ Stop rec -> stops recording; the last instant of what
                                   you recorded keeps sounding (Audio Pause).
                     ■ Stop     -> silence.  ▶ Play -> replays the recording;
@@ -13,7 +13,7 @@ settings below to choose what happens:
                     Space = play / pause (or stop recording).
                     Speed slider below 1.0 -> slow motion, same pitch.
                     The spectrogram of the whole sound is under the waveform.
-                    "Audio Pause" unticked -> an ordinary (silent) pause.
+                    "Sustain on pause" unticked -> an ordinary (silent) pause.
                     Open... plays a sound file instead of a recording.
   MODE = "offline"  pauses SOUND_FILE at PAUSE_TIME for HOLD_SECONDS and
                     writes the result (.wav, sine part, noise part, figure)

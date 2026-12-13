@@ -56,14 +56,14 @@ In the app:
 
 | Control | What it does |
 | --- | --- |
-| **● Record** / **■ Stop rec** | Record from the microphone. When you stop, the last instant of the recording keeps sounding. |
-| **▶ Play** / **⏸ Pause** (Space) | Play the recording or an opened file. Pausing holds the sound at that instant. |
-| **■ Stop** | Silence everything. |
+| **● Rec** / **■ Stop rec** | Record from the microphone. When you stop, the last instant of the recording keeps sounding. |
+| **▶ Play** / **❚❚ Pause** (Space) | Play the recording or an opened file. Pausing holds the sound at that instant. |
+| **■** | Stop: silence everything. |
 | **Open…** | Load a sound file (WAV, FLAC, OGG, AIFF). |
-| *Audio Pause* | Untick for an ordinary, silent pause, to compare. |
+| *Sustain on pause* | Untick for an ordinary, silent pause, to compare. |
 | *Hold hits* | Hold clicks and drum hits as described above. |
-| **Speed** slider | 1.0 = normal; lower = slow motion at the same pitch. Can be moved while playing. |
-| Spectrogram | Under the waveform: the spectrogram (0–8 kHz) of the whole opened file or recording, with the play position on it. Click it to jump, like the waveform. |
+| **Speed** slider | 1.00× = normal; lower = slow motion at the same pitch. Can be moved while playing. |
+| Spectrogram | Under the waveform: the spectrogram (0–8 kHz) of the whole opened file or recording, with the play position on it. Click it to jump, like the waveform. The play line turns amber while a sound is held. |
 
 On macOS, allow microphone access for the app you run it from (Terminal or VS Code) the first
 time you record.

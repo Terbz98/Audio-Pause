@@ -1,14 +1,14 @@
 """
 Audio Pause - live player.
 
-Press Record and make a sound; press Stop rec (or the space bar) and the
+Press Rec and make a sound; press Stop rec (or the space bar) and the
 last instant of the recording is held until you press Stop (silence) or
 Play (replays the recording). Or open a sound file and press Play.
 Press Pause (or the space bar):
-  - "Audio Pause" ON : the sound sustains (Sine + Noise freeze) until you
+  - "Sustain on pause" ON : the sound sustains (Sine + Noise freeze) until you
                        press Play again, then playback continues from the
                        pause point.
-  - "Audio Pause" OFF: an ordinary pause (the sound just stops).
+  - "Sustain on pause" OFF: an ordinary pause (the sound just stops).
   - "Hold hits" ON   : if you pause just after a click or drum hit, the hit
                        is held as a hiss at its own loudness instead of
                        fading to (almost) silence.
@@ -417,61 +417,138 @@ class FileSpectrogram:
                           text=text, tags="axis")
 
 
+# ---- Studio look: dark, one amber accent for the held sound ----
+BG = "#1b1b1d"          # window
+LINE = "#2c2c2f"        # dividers
+BTN = "#2c2c30"         # buttons
+BTN_HOVER = "#3a3a3f"
+TEXT = "#dcdce0"
+MUTED = "#8a8a8f"
+AMBER = "#e8a33d"       # main button, play line while held, speed fill
+AMBER_HOVER = "#f0b45a"
+AMBER_TEXT = "#2a1a00"
+REC = "#e5534b"
+WAVE = "#cfcfd4"
+UI_FONT = ("Helvetica Neue", 12)
+SMALL_FONT = ("Helvetica Neue", 11)
+MONO_FONT = ("Menlo", 13)
+
+
+class FlatButton(tk.Label):
+    """A flat button. tk.Button on macOS ignores background colours, so
+    this is a label that acts on a click."""
+
+    def __init__(self, parent, text, command, bg=BTN, fg=TEXT, hover=BTN_HOVER,
+                 padx=12, pady=5, font=UI_FONT):
+        super().__init__(parent, text=text, bg=bg, fg=fg, padx=padx, pady=pady,
+                         font=font, cursor="hand2")
+        self.command, self.base, self.hover = command, bg, hover
+        self.bind("<Button-1>", lambda e: self.command())
+        self.bind("<Enter>", lambda e: self.config(bg=self.hover))
+        self.bind("<Leave>", lambda e: self.config(bg=self.base))
+
+
+class Toggle(tk.Label):
+    """A check box drawn as text, for the same reason as FlatButton."""
+
+    def __init__(self, parent, text, value, command):
+        super().__init__(parent, bg=BG, fg=TEXT, font=UI_FONT, cursor="hand2")
+        self.text, self.value, self.command = text, value, command
+        self.bind("<Button-1>", self._flip)
+        self._show()
+
+    def _flip(self, event=None):
+        self.value = not self.value
+        self._show()
+        self.command(self.value)
+
+    def _show(self):
+        self.config(text=("☑  " if self.value else "☐  ") + self.text,
+                    fg=TEXT if self.value else MUTED)
+
+
+class Slider(tk.Canvas):
+    """A thin slider with an amber fill, from lo to hi in steps of step."""
+
+    def __init__(self, parent, lo, hi, step, value, command, width=150):
+        super().__init__(parent, width=width, height=22, bg=BG, highlightthickness=0,
+                         cursor="hand2")
+        self.lo, self.hi, self.step, self.command = lo, hi, step, command
+        self.value = value
+        self.bind("<Button-1>", self._drag)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<Configure>", lambda e: self._draw())
+
+    def _drag(self, event):
+        w = max(self.winfo_width() - 16, 1)
+        v = self.lo + (event.x - 8) / w * (self.hi - self.lo)
+        v = round(round(v / self.step) * self.step, 2)
+        v = min(max(v, self.lo), self.hi)
+        if v != self.value:
+            self.value = v
+            self._draw()
+            self.command(v)
+
+    def _draw(self):
+        self.delete("all")
+        w = self.winfo_width()
+        x = 8 + (self.value - self.lo) / (self.hi - self.lo) * (w - 16)
+        self.create_line(8, 11, w - 8, 11, fill="#3a3a3d", width=3, capstyle="round")
+        self.create_line(8, 11, x, 11, fill=AMBER, width=3, capstyle="round")
+        self.create_oval(x - 6, 5, x + 6, 17, fill=TEXT, outline="")
+
+
 class App:
     def __init__(self, root, path=None):
         self.root = root
         self.engine = Engine()
         root.title("Audio Pause")
-        root.geometry("700x500")
-        root.minsize(700, 460)
+        root.geometry("760x500")
+        root.minsize(700, 440)
+        root.configure(bg=BG)
 
-        top = tk.Frame(root, padx=12, pady=10)
+        top = tk.Frame(root, bg=BG, padx=14, pady=10)
         top.pack(fill="x")
-        tk.Button(top, text="Open…", command=self.open).pack(side="left")
-        self.rec_btn = tk.Button(top, text="● Record", width=10, fg="#c0392b",
-                                 command=self.record)
+        FlatButton(top, "Open…", self.open).pack(side="left")
+        self.rec_btn = FlatButton(top, "● Rec", self.record, fg=REC)
         self.rec_btn.pack(side="left", padx=(8, 0))
-        self.file_label = tk.Label(top, text="No file", anchor="w")
-        self.file_label.pack(side="left", padx=10, fill="x", expand=True)
+        self.file_label = tk.Label(top, text="No file", anchor="w", bg=BG, fg=MUTED,
+                                   font=UI_FONT)
+        self.file_label.pack(side="left", padx=12, fill="x", expand=True)
+        self.time_label = tk.Label(top, text="00.00 / 00.00", bg=BG, fg=AMBER,
+                                   font=MONO_FONT)
+        self.time_label.pack(side="right")
+        tk.Frame(root, bg=LINE, height=1).pack(fill="x")
 
-        self.canvas = tk.Canvas(root, height=100, bg="#111", highlightthickness=0)
-        self.canvas.pack(fill="x", padx=12)
+        self.canvas = tk.Canvas(root, height=90, bg=BG, highlightthickness=0)
+        self.canvas.pack(fill="x", padx=14, pady=(10, 0))
         self.canvas.bind("<Button-1>", self.on_click)
         self.canvas.bind("<Configure>", lambda e: self.draw_wave())
 
-        self.spec_canvas = tk.Canvas(root, height=170, bg="#000", highlightthickness=0)
-        self.spec_canvas.pack(fill="x", padx=12, pady=(4, 0))
+        self.spec_canvas = tk.Canvas(root, height=170, bg="#0b0b14", highlightthickness=0)
         self.spec_canvas.bind("<Button-1>", self.on_click)
         self.spec = FileSpectrogram(self.spec_canvas)
 
-        bottom = tk.Frame(root, padx=12, pady=10)
-        bottom.pack(fill="x")
-        self.play_btn = tk.Button(bottom, text="▶ Play", width=10,
-                                  command=self.toggle)
+        # Packed from the bottom first, so the spectrogram takes the rest of
+        # the window when it is resized.
+        self.status = tk.Label(root, text="", bg=BG, fg=MUTED, font=SMALL_FONT)
+        self.status.pack(side="bottom", anchor="w", padx=14, pady=(0, 10))
+        bottom = tk.Frame(root, bg=BG, padx=14, pady=12)
+        bottom.pack(side="bottom", fill="x")
+        self.spec_canvas.pack(fill="both", expand=True, padx=14, pady=(4, 0))
+        self.play_btn = FlatButton(bottom, "▶  Play", self.toggle, bg=AMBER,
+                                   fg=AMBER_TEXT, hover=AMBER_HOVER, padx=16, pady=7)
+        self.play_btn.config(width=8)
         self.play_btn.pack(side="left")
-        tk.Button(bottom, text="■ Stop", width=7,
-                  command=self.stop).pack(side="left", padx=(6, 0))
-        self.mode = tk.BooleanVar(value=True)
-        tk.Checkbutton(bottom, text="Audio Pause (sustain on pause)",
-                       variable=self.mode, command=self.on_mode).pack(side="left", padx=12)
-        self.hits = tk.BooleanVar(value=True)
-        tk.Checkbutton(bottom, text="Hold hits", variable=self.hits,
-                       command=self.on_hits).pack(side="left")
-        self.time_label = tk.Label(bottom, text="0.00 / 0.00 s")
-        self.time_label.pack(side="right")
-
-        speed_row = tk.Frame(root, padx=12)
-        speed_row.pack(fill="x")
-        tk.Label(speed_row, text="Speed").pack(side="left")
-        self.speed = tk.DoubleVar(value=1.0)
-        tk.Scale(speed_row, variable=self.speed, from_=0.1, to=1.0, resolution=0.05,
-                 orient="horizontal", length=260, showvalue=True,
-                 command=self.on_speed).pack(side="left", padx=8)
-        tk.Label(speed_row, text="1.0 = normal, lower = slow motion (same pitch)",
-                 fg="#666").pack(side="left")
-
-        self.status = tk.Label(root, text="Space = play / pause", fg="#666")
-        self.status.pack(anchor="w", padx=12, pady=(4, 0))
+        FlatButton(bottom, "■", self.stop, pady=7).pack(side="left", padx=(6, 0))
+        Toggle(bottom, "Sustain on pause", True, self.on_mode).pack(side="left", padx=(16, 0))
+        Toggle(bottom, "Hold hits", True, self.on_hits).pack(side="left", padx=(14, 0))
+        self.speed_label = tk.Label(bottom, text="1.00×", bg=BG, fg=TEXT, font=MONO_FONT,
+                                    width=5, anchor="e")
+        self.speed_label.pack(side="right")
+        self.speed = Slider(bottom, 0.1, 1.0, 0.05, 1.0, self.on_speed)
+        self.speed.pack(side="right", padx=(6, 4))
+        tk.Label(bottom, text="SPEED", bg=BG, fg=MUTED, font=SMALL_FONT).pack(side="right")
 
         root.bind("<space>", lambda e: self.toggle())
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -492,7 +569,9 @@ class App:
         except Exception as exc:          # show the error instead of crashing
             messagebox.showerror("Audio Pause", f"Could not open file:\n{exc}")
             return
-        self.file_label.config(text=os.path.basename(path))
+        e = self.engine
+        self.file_label.config(text=f"{os.path.basename(path)}  ·  {e.fs / 1000:g} kHz"
+                                    f"  ·  {len(e.x) / e.fs:.2f} s", fg=TEXT)
         self.draw_wave()
         self.spec.set_signal(self.engine.x, self.engine.fs)
 
@@ -500,8 +579,9 @@ class App:
         e = self.engine
         if e.recording:
             peak = e.record_stop()
-            self.file_label.config(text=f"Recording ({len(e.x) / e.fs:.1f} s)")
-            self.rec_btn.config(text="● Record")
+            self.file_label.config(text=f"Recording  ·  {e.fs / 1000:g} kHz  ·  "
+                                        f"{len(e.x) / e.fs:.2f} s", fg=TEXT)
+            self.rec_btn.config(text="● Rec")
             self.draw_wave()
             self.spec.set_signal(e.x, e.fs)
             if peak == 0:
@@ -517,7 +597,7 @@ class App:
             messagebox.showerror("Audio Pause", f"Could not open the microphone:\n{exc}")
             return
         self.rec_btn.config(text="■ Stop rec")
-        self.file_label.config(text="Recording…")
+        self.file_label.config(text="Recording…", fg=REC)
         self.canvas.delete("wave")
         self.spec.draw(message="Recording… the spectrogram appears when you press Stop rec")
 
@@ -535,13 +615,14 @@ class App:
         else:
             e.play()
 
-    def on_mode(self):
-        self.engine.audio_pause = self.mode.get()
+    def on_mode(self, on):
+        self.engine.audio_pause = on
 
-    def on_hits(self):
-        self.engine.hold_hits = self.hits.get()
+    def on_hits(self, on):
+        self.engine.hold_hits = on
 
     def on_speed(self, value):
+        self.speed_label.config(text=f"{value:.2f}×")
         self.engine.set_speed(float(value))
 
     def on_click(self, event):
@@ -571,7 +652,7 @@ class App:
         mid = h / 2
         for i, p in enumerate(peaks):
             c.create_line(i, mid - p * mid * 0.9, i, mid + p * mid * 0.9,
-                          fill="#4aa3df", tags="wave")
+                          fill=WAVE, tags="wave")
 
     def tick(self):
         e = self.engine
@@ -581,21 +662,25 @@ class App:
             if total > 0 and not e.recording:
                 xpos = (e.resume_pos / e.fs if e.state in ("frozen", "paused")
                         else t) / total * c.winfo_width()
-                color = "#ffcc33" if e.state == "frozen" else "white"
+                color = AMBER if e.state == "frozen" else "white"
                 c.create_line(xpos, 0, xpos, c.winfo_height(), fill=color,
                               width=2, tags="head")
-        labels = {"playing": "⏸ Pause", "frozen": "▶ Play",
-                  "paused": "▶ Play", "stopped": "▶ Play"}
+        labels = {"playing": "❚❚  Pause", "frozen": "▶  Play",
+                  "paused": "▶  Play", "stopped": "▶  Play"}
         self.play_btn.config(text=labels[e.state])
-        status = {"frozen": "Paused - sound sustained (Sine + Noise)",
-                  "paused": "Paused - silent",
+        status = {"frozen": "Held  ·  Sine + Noise",
+                  "paused": "Paused  ·  silent",
                   "playing": "Playing", "stopped": "Stopped"}[e.state]
+        freeze = e.freeze
+        if e.state == "frozen" and freeze is not None:
+            status += f"  ·  {len(freeze.models[0].amps)} sines"
         if e.state == "playing" and e.speed < 1:
-            status = f"Playing - slow motion x{e.speed:.2f} (Sine + Noise)"
+            status = f"Slow motion  ·  {e.speed:.2f}×  ·  same pitch"
         if e.recording:
-            status = f"● Recording {e.recorded_seconds():.1f} s - press Space or Stop rec"
-        self.status.config(text=f"{status}   ·   Space = play / pause")
-        self.time_label.config(text=f"{t:.2f} / {total:.2f} s")
+            status = f"● Recording {e.recorded_seconds():.1f} s  ·  Space or Stop rec to finish"
+        self.status.config(text=f"{status}      Space = play / pause",
+                           fg=AMBER if e.state == "frozen" else MUTED)
+        self.time_label.config(text=f"{t:05.2f} / {total:05.2f}")
         self.root.after(30, self.tick)
 
 
