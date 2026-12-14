@@ -330,6 +330,12 @@ class FreezeModel:
         self.res_pow, self.f_an = res_pow, f_an
 
         self.use_sines, self.use_noise = use_sines, use_noise
+        # Playback controls, changed while the sound is held (see hold.py):
+        # pitch ratio (2.0 = one octave up) and the gains of the two parts.
+        self.ratio = 1.0
+        self.sine_gain = 1.0
+        self.noise_gain = 1.0
+        self._env_ratio, self._env = 1.0, None
         self.rng = np.random.default_rng(seed)
         self._ola_win = np.sqrt(periodic_hann(n))    # sqrt-Hann, 50% overlap
         self._noise_buf = np.zeros(0)
@@ -362,9 +368,19 @@ class FreezeModel:
                 self._noise_gain *= g
 
     # -- noise synthesis by overlap-add of random-phase frames --
+    def _shifted_env(self):
+        """Noise envelope moved up or down in frequency by self.ratio."""
+        if self.ratio == 1.0:
+            return self.noise_env
+        if self._env is None or self._env_ratio != self.ratio:
+            f = np.arange(len(self.noise_env))
+            self._env = np.interp(f / self.ratio, f, self.noise_env, right=0.0)
+            self._env_ratio = self.ratio
+        return self._env
+
     def _noise_frame(self):
         n = self.n
-        spec = self.noise_env * (self.rng.standard_normal(n // 2 + 1)
+        spec = self._shifted_env() * (self.rng.standard_normal(n // 2 + 1)
                                  + 1j * self.rng.standard_normal(n // 2 + 1))
         return np.fft.irfft(spec, n) * self._ola_win
 
@@ -395,11 +411,18 @@ class FreezeModel:
         out = np.zeros(count)
         if self.use_sines and len(self.amps):
             t = np.arange(count)
-            out += (self.amps[:, None] *
-                    np.cos(self.omega[:, None] * t + self.phase[:, None])).sum(0)
-            self.phase = np.mod(self.phase + self.omega * count, 2 * np.pi)
+            omega = self.omega * self.ratio
+            amps = np.where(omega < np.pi, self.amps, 0.0) * self.sine_gain
+            out += (amps[:, None] *
+                    np.cos(omega[:, None] * t + self.phase[:, None])).sum(0)
+            # Each sine keeps its own running phase, so a change of pitch
+            # between blocks continues the waveform without a jump.
+            self.phase = np.mod(self.phase + omega * count, 2 * np.pi)
         if self.use_noise:
-            out += self._noise(count)
+            noise = self._noise(count)
+            if self.noise_gain != 1.0:
+                noise = noise * self.noise_gain
+            out += noise
         return out
 
 

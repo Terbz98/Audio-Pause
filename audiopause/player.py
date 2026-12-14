@@ -15,6 +15,11 @@ Press Pause (or the space bar):
 Speed below 1.0 plays in slow motion with the same Sine + Noise model
 (pitch stays the same). Under the waveform is the spectrogram of the whole
 sound (the opened file or the recording), with the play position on it.
+While paused, a badge on the spectrogram shows the note at the pause point and
+the key of the last 10 s before it (see musical.py). The hold bar under Play
+changes the held sound (see hold.py): how much of it covers the sound, the
+sines / noise mix, its pitch (optionally snapped to the key), layering several
+holds, and a livelier hold that moves a little.
 
 Run from the Final Project folder:
   .venv/bin/python -m audiopause.player [file.wav]
@@ -25,12 +30,14 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
+from tkinter import font as tkfont
 
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
 
-from audiopause.freeze import MultiChannelFreeze
+from audiopause.hold import Layer
+from audiopause.musical import held_note, key_before
 from audiopause.slowmo import MultiChannelSlowMotion, choose_slowmo_frame_seconds
 
 BLOCK = 512            # samples per audio callback
@@ -46,7 +53,16 @@ class Engine:
         self.fs = 44100
         self.pos = 0                 # read position in the file (samples)
         self.state = "stopped"       # stopped | playing | frozen | paused
-        self.freeze = None           # MultiChannelFreeze while frozen
+        self.freeze = None           # hold.Layer while frozen
+        self.layers = []             # earlier holds still sounding (Layer holds)
+        self.layering = False
+        self.lively = False
+        self.pitch = 0               # semitones, for the held sound
+        self.snap = False            # snap the held note to the detected key
+        self.mix = 0.5               # 0 = sines only, 0.5 = both, 1 = noise only
+        self.hold_amount = 1.0       # 1 = full hold; below 1 the sound goes on
+        self._amount_now = 1.0       #   underneath at (1 - amount)
+        self._limit = 1.0            # gain of the output limiter
         self.fade = None             # (kind, index, length) during a cross-fade
         self.audio_pause = True
         self.hold_hits = True
@@ -76,6 +92,7 @@ class Engine:
             self.resume_pos = 0
             self.state = "stopped"
             self.freeze = None
+            self.layers = []
             self.fade = None
             self.slow = None
             self.src_fade = None
@@ -101,6 +118,7 @@ class Engine:
         with self.lock:
             self.state = "stopped"
             self.freeze = None
+            self.layers = []
             self.fade = None
             self.slow = None
             self.src_fade = None
@@ -143,7 +161,7 @@ class Engine:
             self.slow_frame = slow_frame
             use_freeze = self.audio_pause
         if use_freeze and len(x) > 0.1 * fs:
-            model = MultiChannelFreeze(x, fs, len(x), hold_hits=self.hold_hits)
+            model = Layer(x, fs, len(x), hold_hits=self.hold_hits, lively=self.lively)
             with self.lock:
                 self.freeze = model
                 # fade from the (silent) end of the recording into the hold
@@ -160,11 +178,24 @@ class Engine:
                 return
             self.state = "stopped"
             self.freeze = None
+            self.layers = []
             self.fade = None
             self.slow = None
             self.src_fade = None
             self.pos = 0
             self.resume_pos = 0
+
+    def clear_layers(self):
+        """Fade out the earlier holds (Layer holds)."""
+        with self.lock:
+            for layer in self.layers:
+                layer.target = 0.0
+
+    def set_lively(self, on):
+        with self.lock:
+            self.lively = on
+            if self.freeze is not None:
+                self.freeze.set_lively(on)
 
     # ---------------- controls ----------------
     def _new_slow(self, start):
@@ -175,7 +206,18 @@ class Engine:
         with self.lock:
             if self.x is None:
                 return
-            if self.state == "frozen":
+            if self.state == "frozen" and self.layering:
+                # Keep the held sound going as a layer under the playback.
+                layer = self.freeze
+                layer.gain = min(layer.gain, self._amount_now)
+                layer.target = 1.0
+                self.layers.append(layer)
+                for old in self.layers[:-4]:          # at most 4 layers
+                    old.target = 0.0
+                self.freeze = None
+                self.fade = (("fade_in", 0, self._fade_len())
+                             if self._amount_now >= 1 else None)
+            elif self.state == "frozen":
                 self.fade = ("out_of_freeze", 0, self._fade_len())
             elif self.state == "paused":
                 self.fade = ("fade_in", 0, self._fade_len())
@@ -213,7 +255,7 @@ class Engine:
             hold_hits = self.hold_hits
         if use_freeze:
             # Analysis takes a few ms; do it outside the lock.
-            model = MultiChannelFreeze(self.x, self.fs, p, hold_hits=hold_hits)
+            model = Layer(self.x, self.fs, p, hold_hits=hold_hits, lively=self.lively)
             with self.lock:
                 if self.state != "playing":
                     return
@@ -221,7 +263,7 @@ class Engine:
                 # sines by the same amount so their phase matches the
                 # original at the current position.
                 if self.pos > p and self.slow is None:
-                    model.render(self.pos - p)
+                    model.render(self.pos - p, self)
                 self.freeze = model
                 # The pause takes effect at the current position: cross-fade
                 # from what is playing into the frozen sound, and resume
@@ -295,16 +337,39 @@ class Engine:
             outdata[:] = self._render(frames)
 
     def _render(self, frames):
-        if self.x is None or self.state == "stopped":
+        if self.x is None:
             return np.zeros((frames, outdata_channels(self)))
+        out = self._render_main(frames)
+        # Earlier holds (Layer holds) sound on top of everything else.
+        for layer in self.layers:
+            out = out + layer.render(frames, self)
+        self.layers = [layer for layer in self.layers if not layer.done]
+        return self._limiter(out)
+
+    def _limiter(self, out):
+        """Keep the sum of layers below full scale: the gain drops at once
+        when a block would clip, and comes back up over about a second."""
+        peak = np.abs(out).max() if out.size else 0.0
+        need = min(1.0, 0.98 / peak) if peak > 0 else 1.0
+        new = min(need, self._limit + len(out) / self.fs)
+        g = np.linspace(self._limit, new, len(out)) if new != self._limit else new
+        g = np.minimum(g, need)
+        self._limit = new
+        return out * (g[:, None] if np.ndim(g) else g)
+
+    def _render_main(self, frames):
+        if self.state == "stopped":
+            return np.zeros((frames, self.x.shape[1]))
         fade = self.fade
         if self.state == "playing":
             out = self._moving(frames)
             if fade and fade[0] == "out_of_freeze":
                 kind, i, L = fade
                 g = gains(i, frames, L)
-                frozen = self.freeze.render(frames)
-                out = frozen * (1 - g)[:, None] + out * g[:, None]
+                a = self._amount_now
+                frozen = self.freeze.render(frames, self)
+                wet = (a * (1 - g))[:, None]
+                out = frozen * wet + out * (1 - wet)
                 self._advance_fade(frames)
                 if self.fade is None:
                     self.freeze = None
@@ -318,16 +383,27 @@ class Engine:
                 self._end_motion()
             return out
         if self.state == "frozen":
-            frozen = self.freeze.render(frames)
+            frozen = self.freeze.render(frames, self)
+            # Hold amount, ramped over the block so a change makes no click
+            a = np.linspace(self._amount_now, self.hold_amount, frames)
+            self._amount_now = self.hold_amount
             if fade and fade[0] == "into_freeze":
-                g = gains(fade[1], frames, fade[2])
+                wet = gains(fade[1], frames, fade[2]) * a
                 moving = self._moving(frames)
-                out = moving * (1 - g)[:, None] + frozen * g[:, None]
+                out = moving * (1 - wet)[:, None] + frozen * wet[:, None]
                 self._advance_fade(frames)
-                if self.fade is None:
+                if self.fade is None and self.hold_amount >= 1:
+                    # Full hold: time stops, Play continues from the pause.
                     self.pos = self.resume_pos
                     self._end_motion()
                 return out
+            if a.min() < 1:
+                # The sound goes on underneath the hold.
+                moving = self._moving(frames)
+                if self.pos >= len(self.x):
+                    self.pos = len(self.x)
+                    self._end_motion()
+                return moving * (1 - a)[:, None] + frozen * a[:, None]
             return frozen
         if self.state == "paused":
             if fade and fade[0] == "fade_out":
@@ -375,9 +451,10 @@ def spectrogram_image(x, fs, width, height, f_max=8000.0, range_db=80.0):
     return SPEC_LUT[(v * 255).astype(int)]
 
 
-# magma-like colour map (dark -> purple -> orange -> pale yellow)
-_stops = np.array([[0, 0, 4], [80, 18, 123], [182, 54, 121],
-                   [251, 136, 97], [252, 253, 191]], dtype=float)
+# viridis-like colour map (dark blue -> teal -> green -> yellow), starting
+# from the window's dark slate so quiet parts blend into the background
+_stops = np.array([[20, 26, 33], [59, 82, 139], [33, 145, 140],
+                   [94, 201, 98], [253, 231, 37]], dtype=float)
 SPEC_LUT = np.stack([np.interp(np.linspace(0, 1, 256), np.linspace(0, 1, 5), _stops[:, c])
                      for c in range(3)], axis=1).astype(np.uint8)
 
@@ -417,67 +494,154 @@ class FileSpectrogram:
                           text=text, tags="axis")
 
 
-# ---- Studio look: dark, one amber accent for the held sound ----
-BG = "#1b1b1d"          # window
-LINE = "#2c2c2f"        # dividers
-BTN = "#2c2c30"         # buttons
-BTN_HOVER = "#3a3a3f"
-TEXT = "#dcdce0"
-MUTED = "#8a8a8f"
-AMBER = "#e8a33d"       # main button, play line while held, speed fill
-AMBER_HOVER = "#f0b45a"
-AMBER_TEXT = "#2a1a00"
-REC = "#e5534b"
-WAVE = "#cfcfd4"
+# ---- Slate and sage: blue-grey, one sage-green accent for the held sound ----
+BG = "#232a33"          # window
+PANEL = "#2a323d"       # hold bar
+BTN = "#323c48"         # pill buttons and chips
+BTN_HOVER = "#3d4856"
+CHIP_ON = "#2f4a3c"     # a chip that is switched on
+TRACK = "#3a4552"       # empty part of a slider
+DIM = "#64717f"         # slider fill while nothing is held
+TEXT = "#e3e7ec"
+MUTED = "#8d99a6"
+ACCENT = "#8cc7a1"      # play button, play line while held, slider fill
+ACCENT_HOVER = "#a3d4b4"
+ACCENT_TEXT = "#16251c"
+REC = "#e07a6f"
+WAVE = "#c9d3dd"
+SPEC_BG = "#141a21"
 UI_FONT = ("Helvetica Neue", 12)
 SMALL_FONT = ("Helvetica Neue", 11)
+TAG_FONT = ("Helvetica Neue", 11, "bold")
 MONO_FONT = ("Menlo", 13)
 
 
-class FlatButton(tk.Label):
-    """A flat button. tk.Button on macOS ignores background colours, so
-    this is a label that acts on a click."""
-
-    def __init__(self, parent, text, command, bg=BTN, fg=TEXT, hover=BTN_HOVER,
-                 padx=12, pady=5, font=UI_FONT):
-        super().__init__(parent, text=text, bg=bg, fg=fg, padx=padx, pady=pady,
-                         font=font, cursor="hand2")
-        self.command, self.base, self.hover = command, bg, hover
-        self.bind("<Button-1>", lambda e: self.command())
-        self.bind("<Enter>", lambda e: self.config(bg=self.hover))
-        self.bind("<Leave>", lambda e: self.config(bg=self.base))
+def rounded_rect(canvas, x0, y0, x1, y1, r, **kw):
+    """A rectangle with rounded corners (a smoothed polygon)."""
+    r = max(0, min(r, (x1 - x0) / 2, (y1 - y0) / 2))
+    pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+           x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+    return canvas.create_polygon(pts, smooth=True, **kw)
 
 
-class Toggle(tk.Label):
-    """A check box drawn as text, for the same reason as FlatButton."""
+class Pill(tk.Canvas):
+    """A rounded button. (tk.Button on macOS ignores colours, so buttons are
+    drawn on a canvas.)"""
 
-    def __init__(self, parent, text, value, command):
-        super().__init__(parent, bg=BG, fg=TEXT, font=UI_FONT, cursor="hand2")
-        self.text, self.value, self.command = text, value, command
-        self.bind("<Button-1>", self._flip)
-        self._show()
+    def __init__(self, parent, text, command, fill=BTN, fg=TEXT, hover=BTN_HOVER,
+                 font=UI_FONT, padx=12, height=28):
+        self.parent_bg = parent.cget("bg")
+        super().__init__(parent, height=height, bg=self.parent_bg,
+                         highlightthickness=0, cursor="hand2")
+        self.command, self.fill, self.fg, self.hover = command, fill, fg, hover
+        self.font, self.padx, self.h = tkfont.Font(font=font), padx, height
+        self.text, self.hovered = text, False
+        self.bind("<Button-1>", lambda e: self.click())
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+        self.set_text(text)
+
+    def click(self):
+        self.command()
+
+    def _hover(self, on):
+        self.hovered = on
+        self._draw()
+
+    def set_text(self, text):
+        self.text = text
+        self.config(width=self.font.measure(text) + 2 * self.padx)
+        self._draw()
+
+    def colours(self):
+        return (self.hover if self.hovered else self.fill), self.fg
+
+    def _draw(self):
+        self.delete("all")
+        w = self.font.measure(self.text) + 2 * self.padx
+        fill, fg = self.colours()
+        rounded_rect(self, 0, 0, w, self.h, self.h / 2, fill=fill, outline="")
+        self.create_text(w / 2, self.h / 2, text=self.text, fill=fg, font=self.font)
+
+
+class Toggle(Pill):
+    """An on/off chip: green when on."""
+
+    def __init__(self, parent, text, value, command, **kw):
+        self.value = value
+        super().__init__(parent, text, command, **kw)
+
+    def click(self):
+        self._flip()
 
     def _flip(self, event=None):
         self.value = not self.value
-        self._show()
+        self._draw()
         self.command(self.value)
 
-    def _show(self):
-        self.config(text=("☑  " if self.value else "☐  ") + self.text,
-                    fg=TEXT if self.value else MUTED)
+    def colours(self):
+        if self.value:
+            return CHIP_ON, ACCENT
+        return (self.hover if self.hovered else self.fill), MUTED
+
+
+class RoundButton(tk.Canvas):
+    """A round button with a drawn symbol: 'play', 'pause' or 'stop'."""
+
+    def __init__(self, parent, symbol, command, size=40, fill=ACCENT, fg=ACCENT_TEXT,
+                 hover=ACCENT_HOVER):
+        super().__init__(parent, width=size, height=size, bg=parent.cget("bg"),
+                         highlightthickness=0, cursor="hand2")
+        self.size, self.symbol, self.command = size, symbol, command
+        self.fill, self.fg, self.hover, self.hovered = fill, fg, hover, False
+        self.bind("<Button-1>", lambda e: self.command())
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+        self._draw()
+
+    def _hover(self, on):
+        self.hovered = on
+        self._draw()
+
+    def set_symbol(self, symbol):
+        if symbol != self.symbol:
+            self.symbol = symbol
+            self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        d, c = self.size, self.size / 2
+        self.create_oval(1, 1, d - 1, d - 1, outline="",
+                         fill=self.hover if self.hovered else self.fill)
+        u = d * 0.16                                  # half the symbol size
+        if self.symbol == "play":
+            self.create_polygon(c - u * 0.8, c - u * 1.1, c - u * 0.8, c + u * 1.1,
+                                c + u * 1.2, c, fill=self.fg, outline="")
+        elif self.symbol == "pause":
+            for x in (c - u * 0.75, c + u * 0.25):
+                self.create_rectangle(x, c - u, x + u * 0.5, c + u, fill=self.fg, outline="")
+        else:                                         # stop
+            self.create_rectangle(c - u * 0.8, c - u * 0.8, c + u * 0.8, c + u * 0.8,
+                                  fill=self.fg, outline="")
 
 
 class Slider(tk.Canvas):
-    """A thin slider with an amber fill, from lo to hi in steps of step."""
+    """A thin slider from lo to hi in steps of step. The fill is the accent
+    colour while active, grey otherwise."""
 
     def __init__(self, parent, lo, hi, step, value, command, width=150):
-        super().__init__(parent, width=width, height=22, bg=BG, highlightthickness=0,
-                         cursor="hand2")
+        super().__init__(parent, width=width, height=22, bg=parent.cget("bg"),
+                         highlightthickness=0, cursor="hand2")
         self.lo, self.hi, self.step, self.command = lo, hi, step, command
-        self.value = value
+        self.value, self.active = value, True
         self.bind("<Button-1>", self._drag)
         self.bind("<B1-Motion>", self._drag)
         self.bind("<Configure>", lambda e: self._draw())
+
+    def set_active(self, on):
+        if on != self.active:
+            self.active = on
+            self._draw()
 
     def _drag(self, event):
         w = max(self.winfo_width() - 16, 1)
@@ -493,9 +657,38 @@ class Slider(tk.Canvas):
         self.delete("all")
         w = self.winfo_width()
         x = 8 + (self.value - self.lo) / (self.hi - self.lo) * (w - 16)
-        self.create_line(8, 11, w - 8, 11, fill="#3a3a3d", width=3, capstyle="round")
-        self.create_line(8, 11, x, 11, fill=AMBER, width=3, capstyle="round")
-        self.create_oval(x - 6, 5, x + 6, 17, fill=TEXT, outline="")
+        self.create_line(8, 11, w - 8, 11, fill=TRACK, width=4, capstyle="round")
+        self.create_line(8, 11, x, 11, fill=ACCENT if self.active else DIM, width=4,
+                         capstyle="round")
+        self.create_oval(x - 7, 4, x + 7, 18, fill=TEXT, outline="")
+
+
+class Panel(tk.Canvas):
+    """A rounded panel. Put widgets in panel.inner (a Frame); the panel
+    takes their height."""
+
+    def __init__(self, parent, fill=PANEL, radius=12, pad=12):
+        super().__init__(parent, bg=parent.cget("bg"), highlightthickness=0, height=10)
+        self.fill, self.radius, self.pad = fill, radius, pad
+        self.inner = tk.Frame(self, bg=fill)
+        self.item = self.create_window(pad, pad, anchor="nw", window=self.inner)
+        self.bind("<Configure>", lambda e: self._draw())
+        self.inner.bind("<Configure>", lambda e: self._fit())
+        # The inner frame may not get a <Configure> while the panel is still
+        # too small to show it, so also fit once the window is built.
+        self.after_idle(self._fit)
+
+    def _fit(self):
+        h = self.inner.winfo_reqheight() + 2 * self.pad
+        if int(self.cget("height")) != h:
+            self.config(height=h)
+
+    def _draw(self):
+        self.delete("bg")
+        w, h = self.winfo_width(), self.winfo_height()
+        rounded_rect(self, 0, 0, w, h, self.radius, fill=self.fill, outline="", tags="bg")
+        self.tag_lower("bg")
+        self.itemconfig(self.item, width=max(w - 2 * self.pad, 1))
 
 
 class App:
@@ -503,52 +696,92 @@ class App:
         self.root = root
         self.engine = Engine()
         root.title("Audio Pause")
-        root.geometry("760x500")
-        root.minsize(700, 440)
+        root.geometry("840x600")
+        root.minsize(800, 520)
         root.configure(bg=BG)
 
-        top = tk.Frame(root, bg=BG, padx=14, pady=10)
+        # ---- top: open / record and the sound's name ----
+        top = tk.Frame(root, bg=BG, padx=16, pady=12)
         top.pack(fill="x")
-        FlatButton(top, "Open…", self.open).pack(side="left")
-        self.rec_btn = FlatButton(top, "● Rec", self.record, fg=REC)
+        Pill(top, "Open…", self.open).pack(side="left")
+        self.rec_btn = Pill(top, "● Rec", self.record, fg=REC)
         self.rec_btn.pack(side="left", padx=(8, 0))
         self.file_label = tk.Label(top, text="No file", anchor="w", bg=BG, fg=MUTED,
                                    font=UI_FONT)
         self.file_label.pack(side="left", padx=12, fill="x", expand=True)
-        self.time_label = tk.Label(top, text="00.00 / 00.00", bg=BG, fg=AMBER,
-                                   font=MONO_FONT)
-        self.time_label.pack(side="right")
-        tk.Frame(root, bg=LINE, height=1).pack(fill="x")
 
-        self.canvas = tk.Canvas(root, height=90, bg=BG, highlightthickness=0)
-        self.canvas.pack(fill="x", padx=14, pady=(10, 0))
+        # ---- the sound: waveform and spectrogram ----
+        self.canvas = tk.Canvas(root, height=80, bg=BG, highlightthickness=0)
+        self.canvas.pack(fill="x", padx=16)
         self.canvas.bind("<Button-1>", self.on_click)
         self.canvas.bind("<Configure>", lambda e: self.draw_wave())
-
-        self.spec_canvas = tk.Canvas(root, height=170, bg="#0b0b14", highlightthickness=0)
+        self.spec_canvas = tk.Canvas(root, height=170, bg=SPEC_BG, highlightthickness=0)
         self.spec_canvas.bind("<Button-1>", self.on_click)
         self.spec = FileSpectrogram(self.spec_canvas)
+        self.badge_text = ""       # note and key, drawn on the spectrogram
+        self.music_for = None      # (sound, pause index, ...) the badge was made for
 
         # Packed from the bottom first, so the spectrogram takes the rest of
         # the window when it is resized.
-        self.status = tk.Label(root, text="", bg=BG, fg=MUTED, font=SMALL_FONT)
-        self.status.pack(side="bottom", anchor="w", padx=14, pady=(0, 10))
-        bottom = tk.Frame(root, bg=BG, padx=14, pady=12)
+        status_row = tk.Frame(root, bg=BG, padx=18)
+        status_row.pack(side="bottom", fill="x", pady=(6, 10))
+        self.status = tk.Label(status_row, text="", bg=BG, fg=MUTED, font=SMALL_FONT)
+        self.status.pack(side="left")
+        tk.Label(status_row, text="Space  play / pause", bg=BG, fg=DIM,
+                 font=SMALL_FONT).pack(side="right")
+
+        # ---- hold bar: changes the held sound; lights up while one is held ----
+        panel = Panel(root)
+        panel.pack(side="bottom", fill="x", padx=16)
+        row1 = tk.Frame(panel.inner, bg=PANEL)
+        row1.pack(fill="x")
+        row2 = tk.Frame(panel.inner, bg=PANEL)
+        row2.pack(fill="x", pady=(8, 0))
+        self.held_tag = tk.Label(row1, text="HELD", bg=PANEL, fg=MUTED, font=TAG_FONT,
+                                 width=5, anchor="w")
+        self.held_tag.pack(side="left")
+        self.hold_sliders = []
+
+        def slider(name, lo, hi, step, value, command, text, width):
+            tk.Label(row1, text=name, bg=PANEL, fg=MUTED, font=SMALL_FONT).pack(
+                side="left", padx=(10, 0))
+            sl = Slider(row1, lo, hi, step, value, command, width=120)
+            sl.pack(side="left", padx=(4, 2))
+            self.hold_sliders.append(sl)
+            label = tk.Label(row1, text=text, bg=PANEL, fg=TEXT, font=SMALL_FONT,
+                             width=width, anchor="w")
+            label.pack(side="left")
+            return label
+        self.amount_label = slider("Hold", 0, 1, 0.05, 1.0, self.on_amount, "100%", 4)
+        self.mix_label = slider("Sines ↔ Noise", 0, 1, 0.05, 0.5, self.on_mix, "both", 5)
+        self.pitch_label = slider("Pitch", -12, 12, 1, 0, self.on_pitch, "+0 st", 5)
+        Toggle(row2, "Snap to key", False, self.on_snap, height=26).pack(side="left")
+        Toggle(row2, "Layer holds", False, self.on_layering, height=26).pack(
+            side="left", padx=(6, 0))
+        Toggle(row2, "Livelier hold", False, self.on_lively, height=26).pack(
+            side="left", padx=(6, 0))
+        Pill(row2, "Clear layers", self.engine.clear_layers, height=26).pack(side="right")
+        self.held_ui = None
+
+        # ---- transport: play, stop, time, playback settings, speed ----
+        bottom = tk.Frame(root, bg=BG, padx=16, pady=12)
         bottom.pack(side="bottom", fill="x")
-        self.spec_canvas.pack(fill="both", expand=True, padx=14, pady=(4, 0))
-        self.play_btn = FlatButton(bottom, "▶  Play", self.toggle, bg=AMBER,
-                                   fg=AMBER_TEXT, hover=AMBER_HOVER, padx=16, pady=7)
-        self.play_btn.config(width=8)
+        self.spec_canvas.pack(fill="both", expand=True, padx=16, pady=(6, 0))
+        self.play_btn = RoundButton(bottom, "play", self.toggle, size=42)
         self.play_btn.pack(side="left")
-        FlatButton(bottom, "■", self.stop, pady=7).pack(side="left", padx=(6, 0))
-        Toggle(bottom, "Sustain on pause", True, self.on_mode).pack(side="left", padx=(16, 0))
-        Toggle(bottom, "Hold hits", True, self.on_hits).pack(side="left", padx=(14, 0))
+        RoundButton(bottom, "stop", self.stop, size=32, fill=BTN, fg=TEXT,
+                    hover=BTN_HOVER).pack(side="left", padx=(8, 0))
+        self.time_label = tk.Label(bottom, text="00.00 / 00.00", bg=BG, fg=TEXT,
+                                   font=MONO_FONT)
+        self.time_label.pack(side="left", padx=(14, 0))
+        Toggle(bottom, "Sustain on pause", True, self.on_mode).pack(side="left", padx=(18, 0))
+        Toggle(bottom, "Hold hits", True, self.on_hits).pack(side="left", padx=(6, 0))
         self.speed_label = tk.Label(bottom, text="1.00×", bg=BG, fg=TEXT, font=MONO_FONT,
                                     width=5, anchor="e")
         self.speed_label.pack(side="right")
-        self.speed = Slider(bottom, 0.1, 1.0, 0.05, 1.0, self.on_speed)
-        self.speed.pack(side="right", padx=(6, 4))
-        tk.Label(bottom, text="SPEED", bg=BG, fg=MUTED, font=SMALL_FONT).pack(side="right")
+        self.speed = Slider(bottom, 0.1, 1.0, 0.05, 1.0, self.on_speed, width=130)
+        self.speed.pack(side="right", padx=(6, 2))
+        tk.Label(bottom, text="Speed", bg=BG, fg=MUTED, font=SMALL_FONT).pack(side="right")
 
         root.bind("<space>", lambda e: self.toggle())
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -581,7 +814,7 @@ class App:
             peak = e.record_stop()
             self.file_label.config(text=f"Recording  ·  {e.fs / 1000:g} kHz  ·  "
                                         f"{len(e.x) / e.fs:.2f} s", fg=TEXT)
-            self.rec_btn.config(text="● Rec")
+            self.rec_btn.set_text("● Rec")
             self.draw_wave()
             self.spec.set_signal(e.x, e.fs)
             if peak == 0:
@@ -596,7 +829,7 @@ class App:
         except Exception as exc:
             messagebox.showerror("Audio Pause", f"Could not open the microphone:\n{exc}")
             return
-        self.rec_btn.config(text="■ Stop rec")
+        self.rec_btn.set_text("■ Stop rec")
         self.file_label.config(text="Recording…", fg=REC)
         self.canvas.delete("wave")
         self.spec.draw(message="Recording… the spectrogram appears when you press Stop rec")
@@ -624,6 +857,30 @@ class App:
     def on_speed(self, value):
         self.speed_label.config(text=f"{value:.2f}×")
         self.engine.set_speed(float(value))
+
+    def on_amount(self, value):
+        self.amount_label.config(text=f"{value:.0%}")
+        self.engine.hold_amount = float(value)
+
+    def on_mix(self, value):
+        self.mix_label.config(text="sines" if value <= 0 else "noise" if value >= 1
+                              else "both" if value == 0.5 else f"{value:.2f}")
+        self.engine.mix = float(value)
+
+    def on_pitch(self, value):
+        self.pitch_label.config(text=f"{int(value):+d} st")
+        self.engine.pitch = int(value)
+
+    def on_snap(self, on):
+        self.engine.snap = on
+
+    def on_layering(self, on):
+        self.engine.layering = on
+        if not on:
+            self.engine.clear_layers()
+
+    def on_lively(self, on):
+        self.engine.set_lively(on)
 
     def on_click(self, event):
         w = max(event.widget.winfo_width(), 1)
@@ -657,31 +914,81 @@ class App:
     def tick(self):
         e = self.engine
         t, total = e.position()
+        held = e.state == "frozen"
         for c in (self.canvas, self.spec_canvas):
             c.delete("head")
             if total > 0 and not e.recording:
-                xpos = (e.resume_pos / e.fs if e.state in ("frozen", "paused")
+                xpos = (e.resume_pos / e.fs if e.state == "paused"
                         else t) / total * c.winfo_width()
-                color = AMBER if e.state == "frozen" else "white"
-                c.create_line(xpos, 0, xpos, c.winfo_height(), fill=color,
-                              width=2, tags="head")
-        labels = {"playing": "❚❚  Pause", "frozen": "▶  Play",
-                  "paused": "▶  Play", "stopped": "▶  Play"}
-        self.play_btn.config(text=labels[e.state])
-        status = {"frozen": "Held  ·  Sine + Noise",
-                  "paused": "Paused  ·  silent",
+                c.create_line(xpos, 0, xpos, c.winfo_height(), width=2, tags="head",
+                              fill=ACCENT if held else "white")
+        self.play_btn.set_symbol("pause" if e.state == "playing" or e.recording
+                                 else "play")
+        if held != self.held_ui:                 # light the hold bar up or down
+            self.held_ui = held
+            self.held_tag.config(fg=ACCENT if held else MUTED)
+            for sl in self.hold_sliders:
+                sl.set_active(held)
+        status = {"frozen": "Held", "paused": "Paused (silent)",
                   "playing": "Playing", "stopped": "Stopped"}[e.state]
-        freeze = e.freeze
-        if e.state == "frozen" and freeze is not None:
-            status += f"  ·  {len(freeze.models[0].amps)} sines"
+        if held and e.freeze is not None:
+            status += f"  ·  {e.freeze.sine_count} sines"
+            if e.hold_amount < 1:
+                status += f"  ·  {e.hold_amount:.0%} over the sound"
+        if e.layers:
+            n = len(e.layers)
+            status += f"  ·  {n} layer{'s' if n > 1 else ''}"
         if e.state == "playing" and e.speed < 1:
             status = f"Slow motion  ·  {e.speed:.2f}×  ·  same pitch"
         if e.recording:
-            status = f"● Recording {e.recorded_seconds():.1f} s  ·  Space or Stop rec to finish"
-        self.status.config(text=f"{status}      Space = play / pause",
-                           fg=AMBER if e.state == "frozen" else MUTED)
-        self.time_label.config(text=f"{t:05.2f} / {total:05.2f}")
+            status = f"● Recording  {e.recorded_seconds():.1f} s"
+        self.status.config(text=status, fg=ACCENT if held else MUTED)
+        self.time_label.config(text=f"{t:05.2f} / {total:05.2f}",
+                               fg=ACCENT if held else TEXT)
+        self.update_music()
+        self.draw_badge()
         self.root.after(30, self.tick)
+
+    def update_music(self):
+        """Note at the pause point and key of the last 10 s, while paused."""
+        e = self.engine
+        if e.state not in ("frozen", "paused") or e.recording or e.x is None:
+            self.music_for = None
+            self.badge_text = ""
+            return
+        layer = e.freeze if e.state == "frozen" else None
+        here = (id(e.x), e.resume_pos, id(layer),
+                round(layer.shift, 2) if layer is not None else None)
+        if here == self.music_for:
+            return
+        self.music_for = here
+        if layer is not None:
+            note, shifted = layer.note_now()
+            key = layer.key
+        else:
+            _, note = held_note(e.x, e.fs, e.resume_pos)
+            key, _ = key_before(e.x, e.fs, e.resume_pos)
+            shifted = None
+        text = note if note else "No clear note"
+        if shifted:
+            text += f"  →  {shifted}"
+        if key:
+            text += f"   ·   key {key}"
+        self.badge_text = text
+
+    def draw_badge(self):
+        """The note and key as a rounded badge at the top right of the
+        spectrogram."""
+        c = self.spec_canvas
+        c.delete("badge")
+        if not self.badge_text:
+            return
+        font = tkfont.Font(font=SMALL_FONT)
+        w = font.measure(self.badge_text) + 24
+        x1 = c.winfo_width() - 10
+        rounded_rect(c, x1 - w, 10, x1, 36, 13, fill=BG, outline="", tags="badge")
+        c.create_text(x1 - w / 2, 23, text=self.badge_text, font=font, tags="badge",
+                      fill=ACCENT if self.engine.state == "frozen" else TEXT)
 
 
 def main():

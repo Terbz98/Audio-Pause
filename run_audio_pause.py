@@ -13,7 +13,10 @@ settings below to choose what happens:
                     Space = play / pause (or stop recording).
                     Speed slider below 1.0 -> slow motion, same pitch.
                     The spectrogram of the whole sound is under the waveform.
-                    "Sustain on pause" unticked -> an ordinary (silent) pause.
+                    "Sustain on pause" switched off -> an ordinary (silent) pause.
+                    Hold / Sines-Noise / Pitch sliders -> change the held sound.
+                    Layer holds -> stack several holds into a chord.
+                    A badge on the spectrogram shows the held note and key.
                     Open... plays a sound file instead of a recording.
   MODE = "offline"  pauses SOUND_FILE at PAUSE_TIME for HOLD_SECONDS and
                     writes the result (.wav, sine part, noise part, figure)
