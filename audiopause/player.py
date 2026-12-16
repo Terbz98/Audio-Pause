@@ -19,7 +19,11 @@ While paused, a badge on the spectrogram shows the note at the pause point and
 the key of the last 10 s before it (see musical.py). The hold bar under Play
 changes the held sound (see hold.py): how much of it covers the sound, the
 sines / noise mix, its pitch (optionally snapped to the key), layering several
-holds, and a livelier hold that moves a little.
+holds, a livelier hold that moves a little, holding only the tones of
+music with drums (Drum-aware) and making the noise part by linear prediction
+(LPC noise). Save hold... writes 5 s of the held sound to a WAV file.
+Live listens to the microphone: Space holds what it hears now, Space again
+lets it go.
 
 Run from the Final Project folder:
   .venv/bin/python -m audiopause.player [file.wav]
@@ -28,6 +32,7 @@ Run from the Final Project folder:
 import os
 import sys
 import threading
+from types import SimpleNamespace
 import tkinter as tk
 from tkinter import filedialog, messagebox
 from tkinter import font as tkfont
@@ -42,6 +47,8 @@ from audiopause.slowmo import MultiChannelSlowMotion, choose_slowmo_frame_second
 
 BLOCK = 512            # samples per audio callback
 FADE_SECONDS = 0.03    # cross-fade between the original and the frozen sound
+LIVE_SECONDS = 10.0    # live mode keeps this much of the microphone
+SAVE_SECONDS = 5.0     # length of a saved held sound
 
 
 class Engine:
@@ -66,6 +73,8 @@ class Engine:
         self.fade = None             # (kind, index, length) during a cross-fade
         self.audio_pause = True
         self.hold_hits = True
+        self.noise_model = "envelope"  # or "lpc" (noise part by linear prediction)
+        self.drums = False           # drum-aware: hold only the tones
         self.resume_pos = 0
         self.speed = 1.0             # < 1: slow motion
         self.slow = None             # MultiChannelSlowMotion while slowed
@@ -78,6 +87,146 @@ class Engine:
         self.recording = False
         self.rec_blocks = []
         self.rec_fs = 44100
+        self.live = False            # live microphone mode
+        self.live_buf = None         # the last LIVE_SECONDS of the microphone
+        self.monitor = False         # play the microphone through (headphones!)
+
+    def new_layer(self, x, fs, p, lively=None):
+        """The held sound at sample p of x, with the current settings."""
+        return Layer(x, fs, p, hold_hits=self.hold_hits,
+                     lively=self.lively if lively is None else lively,
+                     noise_model=self.noise_model, drums=self.drums)
+
+    def held_sound(self, seconds=SAVE_SECONDS):
+        """`seconds` of the sound held right now, with the hold bar's pitch,
+        mix and livelier setting, as (samples, fs) for saving; None when
+        nothing is held. It is made again from the same pause point, so the
+        sound that is playing is not disturbed."""
+        with self.lock:
+            if self.freeze is None or self.state not in ("frozen", "live"):
+                return None
+            x, fs, p = self.x, self.fs, self.resume_pos
+            controls = SimpleNamespace(pitch=self.pitch, snap=self.snap, mix=self.mix)
+            lively = self.lively
+        layer = self.new_layer(x, fs, p, lively=False)
+        if lively:
+            layer.lively = True
+            layer._build_variants()            # here, not in a thread
+        n = int(seconds * fs)
+        y = np.concatenate([layer.render(min(4096, n - i), controls)
+                            for i in range(0, n, 4096)])
+        f = int(0.01 * fs)                     # 10 ms fade in and out
+        ramp = np.sin(0.5 * np.pi * np.linspace(0, 1, f))[:, None]
+        y[:f] *= ramp
+        y[-f:] *= ramp[::-1]
+        peak = np.abs(y).max()
+        return (y * 0.99 / peak if peak > 0.99 else y), fs
+
+    # ---------------- live microphone ----------------
+    def live_start(self):
+        """Live mode: listen to the microphone; live_hold() holds what is
+        sounding right now, live_release() lets it go."""
+        self.stop_stream()
+        fs = int(sd.query_devices(kind="input")["default_samplerate"])
+        with self.lock:
+            self.state = "live"
+            self.fs = fs
+            self.freeze = None
+            self.layers = []
+            self.fade = None
+            self.slow = None
+            self.src_fade = None
+            self.live_buf = np.zeros(int(LIVE_SECONDS * fs))
+            self.live_idx = 0              # next write position in live_buf
+            self.live_filled = 0           # samples written so far (up to the size)
+            self.live = True
+        self.stream = sd.Stream(samplerate=fs, blocksize=BLOCK, channels=(1, 1),
+                                callback=self._live_callback)
+        self.stream.start()
+
+    def _live_snapshot(self):
+        """The microphone so far (at most LIVE_SECONDS), oldest first."""
+        b, i = self.live_buf, self.live_idx
+        x = np.concatenate([b[i:], b[:i]])
+        return x[len(x) - self.live_filled:]
+
+    def _live_callback(self, indata, outdata, frames, time, status):
+        with self.lock:
+            outdata[:] = self._live_render(indata[:, 0].astype(np.float64))
+
+    def _live_render(self, mic):
+        n, b = len(mic), self.live_buf
+        i = self.live_idx
+        first = min(n, len(b) - i)                 # ring buffer write
+        b[i:i + first] = mic[:first]
+        b[:n - first] = mic[first:]
+        self.live_idx = (i + n) % len(b)
+        self.live_filled = min(len(b), self.live_filled + n)
+        out = np.zeros((n, 1))
+        held = 0.0
+        for layer in self.layers:
+            out = out + layer.render(n, self)
+            held = max(held, layer.gain)
+        self.layers = [layer for layer in self.layers if not layer.done]
+        if self.monitor:                           # the hold covers the mic
+            out = out + mic[:, None] * (1.0 - held)
+        return self._limiter(out)
+
+    def live_hold(self):
+        """Hold what the microphone is sounding right now."""
+        with self.lock:
+            if not self.live or self.live_filled < 0.1 * self.fs:
+                return
+            x = self._live_snapshot()[:, None]
+            fs = self.fs
+        layer = self.new_layer(x, fs, len(x))      # analysis outside the lock
+        layer.gain, layer.target = 0.0, 1.0        # 30 ms fade in
+        with self.lock:
+            if not self.live:
+                return
+            if self.freeze is not None and not self.layering:
+                self.freeze.target = 0.0           # the previous hold fades out
+            self.layers.append(layer)
+            playing = [l for l in self.layers if l.target > 0]
+            for old in playing[:-5]:               # at most 4 layers + this one
+                old.target = 0.0
+            self.freeze = layer
+            self.x, self.resume_pos, self.pos = x, len(x), len(x)
+
+    def live_release(self):
+        """Let the held sound go (with Layer holds on it keeps sounding as a
+        layer, and the next hold is added on top)."""
+        with self.lock:
+            if self.freeze is not None and not self.layering:
+                self.freeze.target = 0.0
+            self.freeze = None
+
+    def live_silence(self):
+        """Fade out every held sound and keep listening."""
+        with self.lock:
+            for layer in self.layers:
+                layer.target = 0.0
+            self.freeze = None
+
+    def live_stop(self):
+        """End live mode. The last LIVE_SECONDS of the microphone become the
+        current sound, so it can be played, paused and saved like a file.
+        Returns that sound's length in seconds."""
+        self.stop_stream()
+        with self.lock:
+            self.live = False
+            x = self._live_snapshot()[:, None]
+            if len(x) == 0:
+                x = np.zeros((1, 1))
+            self.x = x
+            self.pos = self.resume_pos = 0
+            self.state = "stopped"
+            self.freeze = None
+            self.layers = []
+            self.fade = None
+        self.slow_frame = choose_slowmo_frame_seconds(x[:, 0], self.fs)
+        self._start_output(self.fs, 1)
+        return len(x) / self.fs
 
     # ---------------- file ----------------
     def load(self, path):
@@ -86,6 +235,7 @@ class Engine:
         slow_frame = choose_slowmo_frame_seconds(x.mean(axis=1), fs)
         self.stop_stream()
         with self.lock:
+            self.live = False
             self.x = x
             self.fs = fs
             self.pos = 0
@@ -116,6 +266,7 @@ class Engine:
         the speakers do not feed back into the microphone."""
         self.stop_stream()
         with self.lock:
+            self.live = False
             self.state = "stopped"
             self.freeze = None
             self.layers = []
@@ -161,7 +312,7 @@ class Engine:
             self.slow_frame = slow_frame
             use_freeze = self.audio_pause
         if use_freeze and len(x) > 0.1 * fs:
-            model = Layer(x, fs, len(x), hold_hits=self.hold_hits, lively=self.lively)
+            model = self.new_layer(x, fs, len(x))
             with self.lock:
                 self.freeze = model
                 # fade from the (silent) end of the recording into the hold
@@ -252,10 +403,9 @@ class Engine:
                 return
             p = self.pos
             use_freeze = self.audio_pause
-            hold_hits = self.hold_hits
         if use_freeze:
             # Analysis takes a few ms; do it outside the lock.
-            model = Layer(self.x, self.fs, p, hold_hits=hold_hits, lively=self.lively)
+            model = self.new_layer(self.x, self.fs, p)
             with self.lock:
                 if self.state != "playing":
                     return
@@ -350,7 +500,9 @@ class Engine:
         """Keep the sum of layers below full scale: the gain drops at once
         when a block would clip, and comes back up over about a second."""
         peak = np.abs(out).max() if out.size else 0.0
-        need = min(1.0, 0.98 / peak) if peak > 0 else 1.0
+        # Only when the sum would really clip: a file that peaks at full
+        # scale plays untouched.
+        need = 0.98 / peak if peak > 1.0 else 1.0
         new = min(need, self._limit + len(out) / self.fs)
         g = np.linspace(self._limit, new, len(out)) if new != self._limit else new
         g = np.minimum(g, need)
@@ -706,9 +858,14 @@ class App:
         Pill(top, "Open…", self.open).pack(side="left")
         self.rec_btn = Pill(top, "● Rec", self.record, fg=REC)
         self.rec_btn.pack(side="left", padx=(8, 0))
+        self.live_btn = Pill(top, "◉ Live", self.live, fg=REC)
+        self.live_btn.pack(side="left", padx=(8, 0))
+        Toggle(top, "Hear mic", False, self.on_monitor).pack(side="left", padx=(6, 0))
+        Pill(top, "Save hold…", self.save_hold).pack(side="right")
         self.file_label = tk.Label(top, text="No file", anchor="w", bg=BG, fg=MUTED,
                                    font=UI_FONT)
         self.file_label.pack(side="left", padx=12, fill="x", expand=True)
+        self.sound_name = "sound"
 
         # ---- the sound: waveform and spectrogram ----
         self.canvas = tk.Canvas(root, height=80, bg=BG, highlightthickness=0)
@@ -719,6 +876,7 @@ class App:
         self.spec_canvas.bind("<Button-1>", self.on_click)
         self.spec = FileSpectrogram(self.spec_canvas)
         self.badge_text = ""       # note and key, drawn on the spectrogram
+        self.status_note = ""      # a short message shown instead of the status
         self.music_for = None      # (sound, pause index, ...) the badge was made for
 
         # Packed from the bottom first, so the spectrogram takes the rest of
@@ -760,6 +918,10 @@ class App:
             side="left", padx=(6, 0))
         Toggle(row2, "Livelier hold", False, self.on_lively, height=26).pack(
             side="left", padx=(6, 0))
+        Toggle(row2, "Drum-aware", False, self.on_drums, height=26).pack(
+            side="left", padx=(6, 0))
+        Toggle(row2, "LPC noise", False, self.on_lpc, height=26).pack(
+            side="left", padx=(6, 0))
         Pill(row2, "Clear layers", self.engine.clear_layers, height=26).pack(side="right")
         self.held_ui = None
 
@@ -797,6 +959,8 @@ class App:
             self.load(path)
 
     def load(self, path):
+        if self.engine.live:
+            self.live()
         try:
             self.engine.load(path)
         except Exception as exc:          # show the error instead of crashing
@@ -807,9 +971,12 @@ class App:
                                     f"  ·  {len(e.x) / e.fs:.2f} s", fg=TEXT)
         self.draw_wave()
         self.spec.set_signal(self.engine.x, self.engine.fs)
+        self.sound_name = os.path.splitext(os.path.basename(path))[0]
 
     def record(self):
         e = self.engine
+        if e.live:
+            self.live()
         if e.recording:
             peak = e.record_stop()
             self.file_label.config(text=f"Recording  ·  {e.fs / 1000:g} kHz  ·  "
@@ -817,6 +984,7 @@ class App:
             self.rec_btn.set_text("● Rec")
             self.draw_wave()
             self.spec.set_signal(e.x, e.fs)
+            self.sound_name = "recording"
             if peak == 0:
                 messagebox.showwarning(
                     "Audio Pause",
@@ -834,14 +1002,67 @@ class App:
         self.canvas.delete("wave")
         self.spec.draw(message="Recording… the spectrogram appears when you press Stop rec")
 
+    def live(self):
+        """Start or end live mode."""
+        e = self.engine
+        if e.live:
+            seconds = e.live_stop()
+            self.live_btn.set_text("◉ Live")
+            self.file_label.config(text=f"Live (last {seconds:.1f} s)  ·  "
+                                        f"{e.fs / 1000:g} kHz", fg=TEXT)
+            self.draw_wave()
+            self.spec.set_signal(e.x, e.fs)
+            self.sound_name = "live"
+            return
+        if e.recording:
+            self.record()
+        try:
+            e.live_start()
+        except Exception as exc:
+            messagebox.showerror("Audio Pause", f"Could not open the microphone:\n{exc}")
+            return
+        self.live_btn.set_text("■ End live")
+        self.file_label.config(text="Live: make a sound, press Space to hold it", fg=REC)
+        self.canvas.delete("wave")
+        self.spec.draw(message="Live: press Space (or Play) to hold what is sounding now; "
+                               "Space again lets it go")
+
+    def save_hold(self):
+        """Save SAVE_SECONDS of the held sound as a WAV file."""
+        got = self.engine.held_sound()
+        if got is None:
+            messagebox.showinfo("Audio Pause", "Nothing is held. Pause with "
+                                "'Sustain on pause' on (or hold in live mode) first.")
+            return
+        y, fs = got
+        t = self.engine.resume_pos / fs
+        path = filedialog.asksaveasfilename(
+            defaultextension=".wav", filetypes=[("WAV", "*.wav")],
+            initialfile=f"{self.sound_name}_hold_{t:.2f}s.wav")
+        if path:
+            sf.write(path, y, fs)
+            self.status_note = f"Saved {SAVE_SECONDS:g} s to {os.path.basename(path)}"
+            self.root.after(4000, lambda: setattr(self, "status_note", ""))
+
     def stop(self):
+        if self.engine.live:
+            self.engine.live_silence()
+            return
         if self.engine.recording:
             self.record()
         self.engine.stop()
 
     def toggle(self):
         e = self.engine
-        if e.recording:
+        if e.live:
+            if e.freeze is None:
+                e.live_hold()
+                if e.freeze is not None:          # show what was held
+                    self.draw_wave()
+                    self.spec.set_signal(e.x, e.fs)
+            else:
+                e.live_release()
+        elif e.recording:
             self.record()
         elif e.state == "playing":
             e.pause()
@@ -882,6 +1103,15 @@ class App:
     def on_lively(self, on):
         self.engine.set_lively(on)
 
+    def on_drums(self, on):
+        self.engine.drums = on
+
+    def on_lpc(self, on):
+        self.engine.noise_model = "lpc" if on else "envelope"
+
+    def on_monitor(self, on):
+        self.engine.monitor = on
+
     def on_click(self, event):
         w = max(event.widget.winfo_width(), 1)
         self.engine.seek(event.x / w)
@@ -914,23 +1144,25 @@ class App:
     def tick(self):
         e = self.engine
         t, total = e.position()
-        held = e.state == "frozen"
+        held = e.state == "frozen" or (e.live and e.freeze is not None)
         for c in (self.canvas, self.spec_canvas):
             c.delete("head")
-            if total > 0 and not e.recording:
+            if total > 0 and not e.recording and not e.live:
                 xpos = (e.resume_pos / e.fs if e.state == "paused"
                         else t) / total * c.winfo_width()
                 c.create_line(xpos, 0, xpos, c.winfo_height(), width=2, tags="head",
                               fill=ACCENT if held else "white")
         self.play_btn.set_symbol("pause" if e.state == "playing" or e.recording
-                                 else "play")
+                                 or (e.live and e.freeze is None) else "play")
         if held != self.held_ui:                 # light the hold bar up or down
             self.held_ui = held
             self.held_tag.config(fg=ACCENT if held else MUTED)
             for sl in self.hold_sliders:
                 sl.set_active(held)
-        status = {"frozen": "Held", "paused": "Paused (silent)",
-                  "playing": "Playing", "stopped": "Stopped"}[e.state]
+        status = {"frozen": "Held", "paused": "Paused (silent)", "playing": "Playing",
+                  "stopped": "Stopped", "live": "Live  ·  listening"}[e.state]
+        if e.live and e.freeze is not None:
+            status = "Live  ·  held"
         if held and e.freeze is not None:
             status += f"  ·  {e.freeze.sine_count} sines"
             if e.hold_amount < 1:
@@ -942,9 +1174,11 @@ class App:
             status = f"Slow motion  ·  {e.speed:.2f}×  ·  same pitch"
         if e.recording:
             status = f"● Recording  {e.recorded_seconds():.1f} s"
+        if self.status_note:
+            status = self.status_note
         self.status.config(text=status, fg=ACCENT if held else MUTED)
-        self.time_label.config(text=f"{t:05.2f} / {total:05.2f}",
-                               fg=ACCENT if held else TEXT)
+        self.time_label.config(text="● LIVE" if e.live else f"{t:05.2f} / {total:05.2f}",
+                               fg=ACCENT if held else REC if e.live else TEXT)
         self.update_music()
         self.draw_badge()
         self.root.after(30, self.tick)
@@ -952,11 +1186,13 @@ class App:
     def update_music(self):
         """Note at the pause point and key of the last 10 s, while paused."""
         e = self.engine
-        if e.state not in ("frozen", "paused") or e.recording or e.x is None:
+        live_held = e.live and e.freeze is not None
+        if (e.state not in ("frozen", "paused") and not live_held) or e.recording \
+                or e.x is None:
             self.music_for = None
             self.badge_text = ""
             return
-        layer = e.freeze if e.state == "frozen" else None
+        layer = e.freeze if e.state == "frozen" or live_held else None
         here = (id(e.x), e.resume_pos, id(layer),
                 round(layer.shift, 2) if layer is not None else None)
         if here == self.music_for:
@@ -983,12 +1219,14 @@ class App:
         c.delete("badge")
         if not self.badge_text:
             return
-        font = tkfont.Font(font=SMALL_FONT)
+        if not hasattr(self, "badge_font"):
+            self.badge_font = tkfont.Font(font=SMALL_FONT)
+        font = self.badge_font
         w = font.measure(self.badge_text) + 24
         x1 = c.winfo_width() - 10
         rounded_rect(c, x1 - w, 10, x1, 36, 13, fill=BG, outline="", tags="badge")
         c.create_text(x1 - w / 2, 23, text=self.badge_text, font=font, tags="badge",
-                      fill=ACCENT if self.engine.state == "frozen" else TEXT)
+                      fill=ACCENT if self.engine.freeze is not None else TEXT)
 
 
 def main():

@@ -16,6 +16,9 @@ freeze.py and adds the player's hold controls:
     only the colour of the sound moves, not its loudness.
   - Fade gain: a layer fades in and out over 30 ms when it is added to or
     removed from a stack of layered holds (no clicks).
+  - Drum-aware: the sound before the pause is split into tones and drums
+    first (hpss.py), and only the tones are held.
+  - LPC noise: the noise part is made by linear prediction (freeze.py).
 """
 
 import threading
@@ -23,6 +26,7 @@ import threading
 import numpy as np
 
 from audiopause.freeze import MultiChannelFreeze
+from audiopause.hpss import SEGMENT, harmonic_part
 from audiopause.musical import held_note, key_before, note_name
 
 MAJOR_STEPS = (0, 2, 4, 5, 7, 9, 11)
@@ -65,13 +69,21 @@ class Layer:
     (semitones), snap (bool) and mix (0 = sines only, 0.5 = both, 1 = noise
     only)."""
 
-    def __init__(self, x, fs, pause_index, hold_hits=True, lively=False):
-        self.x, self.fs, self.pause_index = x, fs, pause_index
-        self.hold_hits = hold_hits
-        self.variants = [MultiChannelFreeze(x, fs, pause_index, hold_hits=hold_hits)]
+    def __init__(self, x, fs, pause_index, hold_hits=True, lively=False,
+                 noise_model="envelope", drums=False):
+        self.fs = fs
+        self.key, _ = key_before(x, fs, pause_index)
+        if drums:
+            # Hold only the tones: the freezes (and the note) are made from
+            # the harmonic part of the sound just before the pause.
+            seconds = SEGMENT + LIVELY_FRAMES * LIVELY_SPACING
+            x, start = harmonic_part(x, fs, pause_index, seconds)
+            pause_index -= start
+        self.src, self.src_index = x, pause_index
+        self.freeze_kw = dict(hold_hits=hold_hits, noise_model=noise_model)
+        self.variants = [MultiChannelFreeze(x, fs, pause_index, **self.freeze_kw)]
         self.weights = np.array([1.0])
         self.f0, _ = held_note(x, fs, pause_index)
-        self.key, _ = key_before(x, fs, pause_index)
         self.shift = 0.0              # semitones applied right now
         self.ratio = 1.0
         self.gain, self.target = 1.0, 1.0
@@ -91,10 +103,10 @@ class Layer:
         # Analysed in the background, so the pause itself is not delayed.
         main = self.variants[0].models
         for j in range(1, LIVELY_FRAMES):
-            p = self.pause_index - int(j * LIVELY_SPACING * self.fs)
+            p = self.src_index - int(j * LIVELY_SPACING * self.fs)
             if p <= 0:
                 break
-            v = MultiChannelFreeze(self.x, self.fs, p, hold_hits=self.hold_hits)
+            v = MultiChannelFreeze(self.src, self.fs, p, **self.freeze_kw)
             for m, m0 in zip(v.models, main):
                 g = model_rms(m0) / model_rms(m) if model_rms(m) > 0 else 0.0
                 m.amps = m.amps * g

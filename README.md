@@ -28,6 +28,19 @@ after one would leave almost silence. When the sound before the pause is mostly 
 and contains a short, loud, broadband event, that event is held as a hiss at its own loudness.
 Voices, instruments and bird song are not affected.
 
+**Drum-aware pause** (`audiopause/hpss.py`). In music with drums, the frame before the pause
+often contains part of a drum hit, which would then be held as a thud or hiss. With *Drum-aware*
+on, the 0.7 s before the pause is first split into tones and drums by median filtering
+(FitzGerald, DAFx 2010): in the spectrogram, a median along time (200 ms) keeps steady tones, a
+median along frequency (500 Hz) keeps drum hits, and every bin where the first is larger is kept as
+tone. Only the tones are held. The median along time looks only backwards, because nothing after
+the pause is known.
+
+**LPC noise.** The noise part can also be made by linear prediction, as in the course's
+sine + noise coder: an all-pole filter 1/A(z) of order 8 is fitted to the residual (from its
+autocorrelation, by Levinson–Durbin), and white noise is passed through it. For a pitch shift, its
+poles are rotated by the same factor.
+
 **Slow motion.** The same model can also move through the sound slowly instead of stopping. Every
 synthesis hop, the analysis position moves only *speed* × hop samples, and that frame's sinusoids
 and noise are resynthesized by overlap-add. Each sinusoid is connected to the nearest one in the
@@ -56,6 +69,11 @@ vector (spectral power per pitch class) is correlated with the Krumhansl–Kessl
 key profiles in all 12 transpositions. *Snap to key* moves the held note, after the pitch shift,
 to the nearest note of that key, exactly in tune.
 
+**Live mode.** *Live* listens to the microphone; Space holds whatever is sounding at that
+moment, and Space again lets it go. With *Layer holds* on, each hold stays, so you can sing a
+chord one note at a time. *Hear mic* plays the microphone through, only with headphones
+(with speakers it feeds back). *End live* turns the last 10 s into the current sound.
+
 ## Run it
 
 Set up once, with Python 3.10 or newer and Tk 8.6 or newer. On macOS, Apple's built-in
@@ -82,6 +100,9 @@ In the app:
 | Round **▶** / **❚❚** button (Space) | Play the recording or an opened file. Pausing holds the sound at that instant. |
 | Round **■** button | Stop: silence everything. |
 | **Open…** | Load a sound file (WAV, FLAC, OGG, AIFF). |
+| **◉ Live** / **■ End live** | Live mode: Space (or the round button) holds what the microphone hears now; Space again lets it go. |
+| *Hear mic* chip | In live mode, play the microphone through. Use headphones. |
+| **Save hold…** | Save 5 s of the held sound (with the hold bar's settings) as a WAV file. |
 | *Sustain on pause* chip | Switch off (grey) for an ordinary, silent pause, to compare. |
 | *Hold hits* chip | Hold clicks and drum hits as described above. |
 | **Speed** slider | 1.00× = normal; lower = slow motion at the same pitch. Can be moved while playing. |
@@ -93,6 +114,8 @@ In the app:
 | *Snap to key* chip | Put the held note exactly on the nearest note of the detected key. |
 | *Layer holds* chip | Play keeps the held sound going; pause again to add another hold on top. |
 | *Livelier hold* chip | The held sound moves a little instead of being perfectly static. |
+| *Drum-aware* chip | Hold only the tones, not the drums (for music with drums). |
+| *LPC noise* chip | Make the noise part by linear prediction instead of the noise envelope. |
 | **Clear layers** | Fade out the earlier holds. |
 | Badge on the spectrogram | While paused: the note at the pause point (and after the pitch shift) and the key of the last 10 s. The key is meant for music; for speech it means little. |
 
@@ -104,7 +127,44 @@ Offline tools (or set `MODE` in `run_audio_pause.py`):
 ```bash
 .venv/bin/python scripts/offline_demo.py sound.wav 1.2 2      # pause at 1.2 s for 2 s -> results/
 .venv/bin/python scripts/evaluate_levels.py sound1.wav sound2.wav
+.venv/bin/python scripts/compare_baselines.py sound1.wav:1.2 sound2.wav   # vs simpler holds
+.venv/bin/python scripts/evaluate_drums.py                                  # drum-aware test
 ```
+
+**Comparison with simpler holds** (`scripts/compare_baselines.py`). Our hold is compared with
+two simpler ways to hold a sound: repeating the last 50 ms (a loop), and the Paulstretch idea
+(Nasca, 2006) of resynthesizing one 250 ms spectrum with random phases. On 7 sounds (152 pause
+points), medians:
+
+| Method | Level error | Spectrum error | Level wobble |
+| --- | --- | --- | --- |
+| Sine + Noise (ours) | 0.0 dB | 6.4 dB | 0.4 dB |
+| Loop 50 ms | 1.2 dB | 4.6 dB | 1.2 dB |
+| Random phase | 2.8 dB | 3.3 dB | 2.1 dB |
+
+Our hold keeps the level and stays steady; the other two copy the recent spectrum more closely,
+because they replay the audio itself, while ours rebuilds it from peaks and a smoothed noise
+envelope. These numbers do not say how good each sounds, so there is also a listening test.
+
+**Listening test** (`scripts/listening_test.py`), in the MUSHRA style (ITU-R BS.1534-3). Five
+steady notes from the EBU SQAM recordings (violin, viola, two cello notes, trumpet) are paused
+where the real note goes on for 2 s. Each listener rates, against that real continuation, a hidden
+copy of it, our hold, the loop, the random-phase hold and a 3.5 kHz low-passed anchor (0–100):
+
+```bash
+.venv/bin/python scripts/listening_test.py make results/listening_test 08.flac:32.60 09.flac:46.90 10.flac:38.65 10.flac:58.10 21.flac:15.10
+.venv/bin/python scripts/listening_test.py run results/listening_test NAME
+.venv/bin/python scripts/listening_test.py summary results/listening_test
+```
+
+**Drum-aware test** (`scripts/evaluate_drums.py`). A made-up song (a chord, kick, snare and
+hi-hat) is paused 5–240 ms after drum hits (45 pause points) and the held sound is compared with
+the held chord alone:
+
+| Method | Level difference (median / worst) | Band error (median) |
+| --- | --- | --- |
+| Plain hold, Hold hits on | 7.1 / 14.2 dB | 5.0 dB |
+| Drum-aware | 1.1 / 3.6 dB | 3.2 dB |
 
 ## Files
 
@@ -115,9 +175,14 @@ Offline tools (or set `MODE` in `run_audio_pause.py`):
 | `audiopause/slowmo.py` | Slow motion with the same Sine + Noise model |
 | `audiopause/hold.py` | One held sound and its controls: pitch, mix, layers, livelier hold |
 | `audiopause/musical.py` | Note and key detection |
+| `audiopause/hpss.py` | Drum-aware pause: harmonic/percussive separation by median filtering |
+| `audiopause/baselines.py` | Simpler holds to compare with: 50 ms loop, random-phase (Paulstretch-style) |
 | `audiopause/player.py` | Live player with recording, speed control and spectrogram (tkinter + sounddevice) |
 | `scripts/offline_demo.py` | Inserts an audio pause into a file; writes WAVs and a figure |
 | `scripts/evaluate_levels.py` | Checks that the sustained sound is as loud as the original |
+| `scripts/compare_baselines.py` | Compares our hold with the simpler holds (numbers, WAVs, figure) |
+| `scripts/evaluate_drums.py` | Tests the drum-aware pause on a made-up song with drums |
+| `scripts/listening_test.py` | MUSHRA-style listening test: makes the sounds, rating window, results |
 
 ## Group
 
