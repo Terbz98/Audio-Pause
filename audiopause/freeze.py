@@ -17,16 +17,11 @@ split into two parts (Sine + Noise decomposition):
      held at the level that was just heard.
 
 Sustaining both parts is like slowing the sound down indefinitely.
-
-The noise part can instead be modelled by linear prediction, as in HW6
-(noise_model="lpc"): an all-pole filter 1/A(z) of order 8 is fitted to the
-residual, and white noise is passed through it.
 """
 
 import numpy as np
-from scipy.linalg import solve_toeplitz
 from scipy.ndimage import percentile_filter
-from scipy.signal import lfilter, peak_prominences
+from scipy.signal import peak_prominences
 
 
 # ----------------------------------------------------------------------------
@@ -243,7 +238,7 @@ class FreezeModel:
                  range_db=70.0, noise_seconds=0.1, frame_seconds="auto",
                  use_sines=True, use_noise=True, hold_hits=True,
                  hit_seconds=0.25, level_seconds=0.02, max_boost_db=12.0,
-                 max_cut_db=30.0, noise_model="envelope", lpc_order=8, seed=None):
+                 max_cut_db=30.0, seed=None):
         self.fs = fs
         if frame_seconds == "auto":
             frame_seconds = choose_frame_seconds(x, fs, pause_index, max_peaks,
@@ -334,27 +329,11 @@ class FreezeModel:
         self.noise_env = np.interp(f_syn, f_an, env)
         self.res_pow, self.f_an = res_pow, f_an
 
-        # LPC noise (HW6): fit A(z) to the residual's autocorrelation, which
-        # is the inverse FFT of its power spectrum (Levinson-Durbin).
-        self.noise_model = noise_model
-        if noise_model == "lpc":
-            r = np.fft.irfft(res_pow)[:lpc_order + 1]
-            if r[0] > 0:
-                a = solve_toeplitz(r[:lpc_order], r[1:lpc_order + 1])
-                self.lpc_a = np.concatenate([[1.0], -a])
-            else:
-                self.lpc_a = np.array([1.0])
-            self._lpc_roots = np.roots(self.lpc_a)
-            self._lpc_cache = (1.0, (1.0, self.lpc_a))
-            self._zi = np.zeros(len(self.lpc_a) - 1)
-
         self.use_sines, self.use_noise = use_sines, use_noise
-        # Playback controls, changed while the sound is held (see hold.py):
-        # pitch ratio (2.0 = one octave up) and the gains of the two parts.
-        self.ratio = 1.0
+        # Gains of the two parts, changed while the sound is held (the
+        # player's Sines / Noise slider, see hold.py).
         self.sine_gain = 1.0
         self.noise_gain = 1.0
-        self._env_ratio, self._env = 1.0, None
         self.rng = np.random.default_rng(seed)
         self._ola_win = np.sqrt(periodic_hann(n))    # sqrt-Hann, 50% overlap
         self._noise_buf = np.zeros(0)
@@ -387,19 +366,9 @@ class FreezeModel:
                 self._noise_gain *= g
 
     # -- noise synthesis by overlap-add of random-phase frames --
-    def _shifted_env(self):
-        """Noise envelope moved up or down in frequency by self.ratio."""
-        if self.ratio == 1.0:
-            return self.noise_env
-        if self._env is None or self._env_ratio != self.ratio:
-            f = np.arange(len(self.noise_env))
-            self._env = np.interp(f / self.ratio, f, self.noise_env, right=0.0)
-            self._env_ratio = self.ratio
-        return self._env
-
     def _noise_frame(self):
         n = self.n
-        spec = self._shifted_env() * (self.rng.standard_normal(n // 2 + 1)
+        spec = self.noise_env * (self.rng.standard_normal(n // 2 + 1)
                                  + 1j * self.rng.standard_normal(n // 2 + 1))
         return np.fft.irfft(spec, n) * self._ola_win
 
@@ -410,36 +379,7 @@ class FreezeModel:
         self._tail = f[h:].copy()
         return out
 
-    @staticmethod
-    def _power_gain(b, a):
-        """Output power of b/A(z) for unit-power white noise."""
-        imp = np.zeros(8192)
-        imp[0] = 1.0
-        return float(np.sum(lfilter(b, a, imp) ** 2))
-
-    def _lpc_for_ratio(self):
-        """(b, A(z)) with the poles rotated by the pitch ratio, which moves
-        the noise spectrum up or down in frequency. Poles moved past the
-        Nyquist frequency are dropped, and b keeps the noise as loud as
-        at ratio 1."""
-        if self._lpc_cache[0] != self.ratio:
-            roots = self._lpc_roots
-            ang = np.angle(roots) * self.ratio
-            keep = np.abs(ang) < np.pi
-            a = np.real(np.poly(np.abs(roots[keep]) * np.exp(1j * ang[keep])))
-            if not hasattr(self, "_lpc_power"):
-                self._lpc_power = self._power_gain([1.0], self.lpc_a)
-            b = np.sqrt(self._lpc_power / self._power_gain([1.0], a))
-            self._lpc_cache = (self.ratio, (b, a))
-        return self._lpc_cache[1]
-
     def _noise(self, count):
-        if self.noise_model == "lpc":
-            b, a = self._lpc_for_ratio()
-            if len(self._zi) != len(a) - 1:
-                self._zi = np.zeros(len(a) - 1)
-            out, self._zi = lfilter([b], a, self.rng.standard_normal(count), zi=self._zi)
-            return out * self._noise_gain
         while len(self._noise_buf) < count:
             self._noise_buf = np.concatenate([self._noise_buf,
                                               self._next_noise_hop()])
@@ -449,11 +389,8 @@ class FreezeModel:
     def _calibrate_noise(self):
         """Scale so the synthesized noise has the measured residual RMS."""
         state = (self.rng.bit_generator.state, self._tail.copy())
-        zi = self._zi.copy() if self.noise_model == "lpc" else None
         test = self._noise(self.fs)
         self.rng.bit_generator.state, self._tail = state[0], state[1]
-        if zi is not None:
-            self._zi = zi
         self._noise_buf = np.zeros(0)
         rms = np.sqrt(np.mean(test ** 2)) + 1e-12
         return self.noise_rms / rms
@@ -462,18 +399,11 @@ class FreezeModel:
         out = np.zeros(count)
         if self.use_sines and len(self.amps):
             t = np.arange(count)
-            omega = self.omega * self.ratio
-            amps = np.where(omega < np.pi, self.amps, 0.0) * self.sine_gain
-            out += (amps[:, None] *
-                    np.cos(omega[:, None] * t + self.phase[:, None])).sum(0)
-            # Each sine keeps its own running phase, so a change of pitch
-            # between blocks continues the waveform without a jump.
-            self.phase = np.mod(self.phase + omega * count, 2 * np.pi)
+            out += ((self.amps * self.sine_gain)[:, None] *
+                    np.cos(self.omega[:, None] * t + self.phase[:, None])).sum(0)
+            self.phase = np.mod(self.phase + self.omega * count, 2 * np.pi)
         if self.use_noise:
-            noise = self._noise(count)
-            if self.noise_gain != 1.0:
-                noise = noise * self.noise_gain
-            out += noise
+            out += self._noise(count) * self.noise_gain
         return out
 
 

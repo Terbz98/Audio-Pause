@@ -14,12 +14,10 @@ settings below to choose what happens:
                     Speed slider below 1.0 -> slow motion, same pitch.
                     The spectrogram of the whole sound is under the waveform.
                     "Sustain on pause" switched off -> an ordinary (silent) pause.
-                    Hold / Sines-Noise / Pitch sliders -> change the held sound.
-                    Layer holds -> stack several holds into a chord.
+                    Sines-Noise slider -> hear each part of the held sound.
                     Drum-aware -> hold only the tones of music with drums.
                     Save hold... -> 5 s of the held sound as a WAV file.
-                    Live -> Space holds what the microphone hears now.
-                    A badge on the spectrogram shows the held note and key.
+                    A badge on the spectrogram shows the held note.
                     Open... plays a sound file instead of a recording.
   MODE = "offline"  pauses SOUND_FILE at PAUSE_TIME for HOLD_SECONDS and
                     writes the result (.wav, sine part, noise part, figure)
