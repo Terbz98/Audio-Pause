@@ -210,16 +210,20 @@ def sine_energy_fraction(x, fs, pause_index, frame_seconds, **kw):
 
 
 def choose_frame_seconds(x, fs, pause_index, max_peaks, min_sep_hz, range_db,
-                         candidates=(0.05, 0.02, 0.01), margin=0.1):
+                         candidates=(0.05, 0.02, 0.01), margin=0.1,
+                         enough=0.75):
     """Pick the analysis frame length for this pause point.
 
     Long frames resolve close harmonics (voices, instruments); short frames
-    follow fast frequency sweeps (bird chirps). Keep the longest frame unless
-    a shorter one explains clearly more of the energy with sinusoids.
+    follow fast frequency sweeps (bird chirps). Keep the longest frame when
+    its sinusoids already explain most of the energy (`enough`); otherwise a
+    shorter one is used if it explains clearly more (`margin`).
     """
     kw = dict(max_peaks=max_peaks, min_sep_hz=min_sep_hz, range_db=range_db)
     best = candidates[0]
     best_frac = sine_energy_fraction(x, fs, pause_index, best, **kw)
+    if best_frac >= enough:
+        return best
     for c in candidates[1:]:
         frac = sine_energy_fraction(x, fs, pause_index, c, **kw)
         if frac > best_frac + margin:

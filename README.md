@@ -21,7 +21,9 @@ At the pause point, the audio just before it is split by a **Sine + Noise decomp
    stops inside the frame would be held too quiet or too loud.
 
 The frame length is chosen per pause point: long frames resolve close harmonics in voices and
-instruments, and short frames follow fast frequency sweeps such as bird chirps.
+instruments, and short frames follow fast frequency sweeps such as bird chirps. A 50 ms frame is
+kept when its sinusoids explain at least 75% of the energy; otherwise a shorter frame (20 or 10 ms)
+is used if it explains clearly more.
 
 **Hold hits.** A click or drum hit is neither a sinusoid nor stationary noise, so pausing just
 after one would leave almost silence. When the sound before the pause is mostly not sinusoidal
@@ -104,7 +106,7 @@ points), medians:
 
 | Method | Level error | Spectrum error | Level wobble |
 | --- | --- | --- | --- |
-| Sine + Noise (ours) | 0.0 dB | 6.4 dB | 0.4 dB |
+| Sine + Noise (ours) | 0.0 dB | 6.1 dB | 0.4 dB |
 | Loop 50 ms | 1.2 dB | 4.6 dB | 1.2 dB |
 | Random phase | 2.8 dB | 3.3 dB | 2.1 dB |
 
@@ -129,8 +131,8 @@ the held chord alone:
 
 | Method | Level difference (median / worst) | Band error (median) |
 | --- | --- | --- |
-| Plain hold, Hold hits on | 7.1 / 14.2 dB | 5.0 dB |
-| Drum-aware | 1.1 / 3.6 dB | 3.2 dB |
+| Plain hold, Hold hits on | 7.1 / 14.0 dB | 4.3 dB |
+| Drum-aware | 1.1 / 3.6 dB | 3.4 dB |
 
 ## Files
 

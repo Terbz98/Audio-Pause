@@ -29,7 +29,10 @@ def choose_slowmo_frame_seconds(x, fs, n_points=8, **kw):
     over n_points pause points spread through the louder part of the file."""
     if len(x) < fs // 10:
         return 0.05
-    kw = {"max_peaks": 100, "min_sep_hz": 30.0, "range_db": 70.0, **kw}
+    # Slow motion follows the sound as it changes, so it does not stop at a
+    # long frame that is good enough to hold one instant (enough=inf).
+    kw = {"max_peaks": 100, "min_sep_hz": 30.0, "range_db": 70.0,
+          "enough": np.inf, **kw}
     hop = fs // 100
     rms = np.array([np.sqrt(np.mean(x[i:i + hop] ** 2))
                     for i in range(0, len(x) - hop, hop)])
