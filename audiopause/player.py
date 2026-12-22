@@ -79,14 +79,15 @@ class Engine:
 
     def held_sound(self, seconds=SAVE_SECONDS):
         """`seconds` of the sound held right now, with the hold bar's mix,
-        as (samples, fs) for saving; None when nothing is held. It is made
-        again from the same pause point, so the sound that is playing is not
-        disturbed."""
+        as (samples, fs, time of the pause in s) for saving; None when nothing
+        is held. It is made again from the same pause point with the same
+        settings, so the sound that is playing is not disturbed."""
         with self.lock:
             if self.freeze is None or self.state != "frozen":
                 return None
-            x, fs, p, mix = self.x, self.fs, self.resume_pos, self.mix
-        layer = self.new_layer(x, fs, p)
+            made_from, mix = self.freeze.made_from, self.mix
+        layer = Layer(*made_from)
+        _, fs, p, _, _ = made_from
         n = int(seconds * fs)
         y = np.concatenate([layer.render(min(4096, n - i), mix)
                             for i in range(0, n, 4096)])
@@ -95,11 +96,13 @@ class Engine:
         y[:f] *= ramp
         y[-f:] *= ramp[::-1]
         peak = np.abs(y).max()
-        return (y * 0.99 / peak if peak > 0.99 else y), fs
+        return (y * 0.99 / peak if peak > 0.99 else y), fs, p / fs
 
     # ---------------- file ----------------
     def load(self, path):
         x, fs = sf.read(path, always_2d=True, dtype="float32")
+        if len(x) == 0:
+            raise ValueError("there is no sound in this file")
         x = x.astype(np.float64)
         slow_frame = choose_slowmo_frame_seconds(x.mean(axis=1), fs)
         self.stop_stream()
@@ -138,11 +141,16 @@ class Engine:
             self.fade = None
             self.slow = None
             self.src_fade = None
-        self.rec_fs = int(sd.query_devices(kind="input")["default_samplerate"])
-        self.rec_blocks = []
-        self.in_stream = sd.InputStream(samplerate=self.rec_fs, channels=1,
-                                        blocksize=BLOCK, callback=self._in_callback)
-        self.in_stream.start()
+        try:
+            self.rec_fs = int(sd.query_devices(kind="input")["default_samplerate"])
+            self.rec_blocks = []
+            self.in_stream = sd.InputStream(samplerate=self.rec_fs, channels=1,
+                                            blocksize=BLOCK, callback=self._in_callback)
+            self.in_stream.start()
+        except Exception:
+            if self.x is not None:   # no microphone: the open file still plays
+                self._start_output(self.fs, self.x.shape[1])
+            raise
         self.recording = True
 
     def _in_callback(self, indata, frames, time, status):
@@ -366,6 +374,8 @@ class Engine:
             if self.pos >= len(self.x):
                 self.state = "stopped"
                 self.pos = len(self.x)
+                self.fade = None
+                self.freeze = None
                 self._end_motion()
             return out
         if self.state == "frozen":
@@ -404,7 +414,8 @@ def outdata_channels(engine):
 
 
 def gains(start, count, length):
-    """Equal-power fade-in gain for samples start..start+count of a fade."""
+    """Fade-in gain (a quarter of a sine) for samples start..start+count of a
+    fade. The other sound fades out with 1 - gain."""
     t = np.clip((np.arange(start, start + count)) / length, 0, 1)
     return np.sin(0.5 * np.pi * t)
 
@@ -754,6 +765,9 @@ class App:
 
     # ---------------- actions ----------------
     def open(self):
+        if self.engine.recording:
+            self.note("Stop the recording first, then open a file")
+            return
         path = filedialog.askopenfilename(
             filetypes=[("Audio", "*.wav *.flac *.ogg *.aiff *.aif"), ("All", "*")])
         if path:
@@ -806,15 +820,18 @@ class App:
             messagebox.showinfo("Audio Pause", "Nothing is held. Pause with "
                                 "'Sustain on pause' on first.")
             return
-        y, fs = got
-        t = self.engine.resume_pos / fs
+        y, fs, t = got
         path = filedialog.asksaveasfilename(
             defaultextension=".wav", filetypes=[("WAV", "*.wav")],
             initialfile=f"{self.sound_name}_hold_{t:.2f}s.wav")
         if path:
             sf.write(path, y, fs)
-            self.status_note = f"Saved {SAVE_SECONDS:g} s to {os.path.basename(path)}"
-            self.root.after(4000, lambda: setattr(self, "status_note", ""))
+            self.note(f"Saved {SAVE_SECONDS:g} s to {os.path.basename(path)}")
+
+    def note(self, text):
+        """Show a short message in the status line for 4 s."""
+        self.status_note = text
+        self.root.after(4000, lambda: setattr(self, "status_note", ""))
 
     def stop(self):
         if self.engine.recording:

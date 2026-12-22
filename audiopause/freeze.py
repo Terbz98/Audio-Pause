@@ -399,8 +399,9 @@ class FreezeModel:
         out = np.zeros(count)
         if self.use_sines and len(self.amps):
             t = np.arange(count)
-            out += ((self.amps * self.sine_gain)[:, None] *
-                    np.cos(self.omega[:, None] * t + self.phase[:, None])).sum(0)
+            out += self.sine_gain * (
+                self.amps[:, None] *
+                np.cos(self.omega[:, None] * t + self.phase[:, None])).sum(0)
             self.phase = np.mod(self.phase + self.omega * count, 2 * np.pi)
         if self.use_noise:
             out += self._noise(count) * self.noise_gain
