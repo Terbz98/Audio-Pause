@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="290" viewBox="0 0 1200 290" role="img" aria-labelledby="title desc">
+  <title id="title">The held sound is sines plus noise</title>
+  <desc id="desc">Three spectrograms: the held sound equals its sinusoids plus its noise.</desc>
+  <rect width="1200" height="290" rx="24" fill="#232A33"/>
+  <g transform="translate(56 0)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"><text y="212" font-size="28" font-weight="700" fill="#E3E7EC">Held sound</text><text y="246" font-size="22" fill="#8D99A6">what you hear while paused</text></g>
+  <g transform="translate(428 0)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"><text y="212" font-size="28" font-weight="700" fill="#E3E7EC">Sines</text><text y="246" font-size="22" fill="#8D99A6">the steady tones</text></g>
+  <g transform="translate(800 0)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"><text y="212" font-size="28" font-weight="700" fill="#E3E7EC">Noise</text><text y="246" font-size="22" fill="#8D99A6">the breath and hiss</text></g>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="30" font-weight="700" fill="#8CC7A1" text-anchor="middle"><text x="414" y="118">=</text><text x="786" y="118">+</text></g>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="464" viewBox="0 0 1200 464" role="img" aria-labelledby="title desc">
+  <title id="title">Audio Pause</title>
+  <desc id="desc">Pause the audio and the sound keeps going. A spectrogram of speech turns into steady horizontal lines for the two seconds it is paused, then the speech continues.</desc>
+  <defs><mask id="window"><rect width="1200" height="464" fill="#fff"/><rect x="56" y="196" width="1088" height="220" rx="12" fill="#000"/></mask></defs>
+  <rect width="1200" height="464" rx="24" fill="#232A33" mask="url(#window)"/>
+  <g id="title-block" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
+    <text x="53" y="92" font-size="64" font-weight="700" letter-spacing="-1" fill="#E3E7EC">Audio Pause</text>
+    <text x="56" y="134" font-size="28" fill="#E3E7EC">Pause the audio and the sound keeps going.</text>
+  </g>
+  <g id="pause-marks">
+    <rect x="297.6" y="196" width="3" height="220" fill="#8CC7A1"/><rect x="697.1" y="196" width="3" height="220" fill="#8CC7A1"/>
+    <circle cx="297.6" cy="416" r="26" fill="#8CC7A1" stroke="#232A33" stroke-width="6"/><path d="M290.6 407v18M304.6 407v18" stroke="#16251C" stroke-width="6"/>
+    <circle cx="700.1" cy="416" r="26" fill="#8CC7A1" stroke="#232A33" stroke-width="6"/><path d="M694.1 405l18 11l-18 11z" fill="#16251C"/>
+  </g>
+  <g id="labels" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="20" fill="#8D99A6">
+    <text x="56" y="182">speech</text><text x="297.6" y="182" font-weight="600" fill="#8CC7A1">paused: the sound holds</text><text x="700.1" y="182">speech continues</text>
+  </g>
+</svg>
